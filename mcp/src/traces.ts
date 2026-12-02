@@ -1,11 +1,13 @@
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
-import { readdir, readFile, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, readdir } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { importTraceFiles, MAX_TRACE_FILES, MAX_TRACE_FILE_BYTES, MAX_TRACE_TOTAL_BYTES } from "../../frontend/src/traceImport";
 import { buildTracePack } from "../../frontend/src/tracePack";
 import type { RequestedUse, TraceImportResult } from "../../frontend/src/traceTypes";
 import { Store } from "./storage";
+import { requireConsent, type Confirm } from "./consent";
 
 const extension = /\.(?:json|jsonl|ndjson)$/i;
 const defaultRoots = () => [
@@ -40,7 +42,9 @@ export async function discoverSources(roots = defaultRoots()) {
         const path = join(directory, entry.name);
         if (entry.isDirectory()) await walk(path, depth + 1);
         else if (entry.isFile() && extension.test(entry.name)) {
-          const metadata = await stat(path);
+          // Dirent types do not follow links; lstat keeps a swapped-in link from being measured.
+          const metadata = await lstat(path);
+          if (!metadata.isFile()) continue;
           files.push({ path, bytes: metadata.size, modified_at: metadata.mtime.toISOString() });
         }
       }
@@ -59,13 +63,20 @@ export async function extractTraces(store: Store, paths: string[]) {
   const files: File[] = [];
   for (const path of selected) {
     if (!extension.test(path)) throw new Error("Choose JSON, JSONL, or NDJSON files; decompress archives first.");
-    const metadata = await stat(path);
-    if (!metadata.isFile()) throw new Error("Choose source files, not folders. Use discover_trace_sources first.");
-    if (metadata.size > MAX_TRACE_FILE_BYTES) throw new Error("Each trace file must be 25 MiB or smaller.");
-    total += metadata.size;
-    if (total > MAX_TRACE_TOTAL_BYTES) throw new Error("A trace batch must be 100 MiB or smaller.");
-    const bytes = await readFile(path);
-    files.push(new File([new Uint8Array(bytes)], basename(path), { type: "application/json" }));
+    // The extension check names the link, so a link is refused rather than followed to another file.
+    if ((await lstat(path)).isSymbolicLink()) throw new Error("Choose the trace file itself, not a symbolic link.");
+    const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)).catch((error: NodeJS.ErrnoException) => {
+      throw error.code === "ELOOP" ? new Error("Choose the trace file itself, not a symbolic link.") : error;
+    });
+    try {
+      const metadata = await handle.stat();
+      if (!metadata.isFile()) throw new Error("Choose source files, not folders. Use discover_trace_sources first.");
+      if (metadata.size > MAX_TRACE_FILE_BYTES) throw new Error("Each trace file must be 25 MiB or smaller.");
+      total += metadata.size;
+      if (total > MAX_TRACE_TOTAL_BYTES) throw new Error("A trace batch must be 100 MiB or smaller.");
+      const bytes = await handle.readFile();
+      files.push(new File([new Uint8Array(bytes)], basename(path), { type: "application/json" }));
+    } finally { await handle.close(); }
   }
   const data = await importTraceFiles(files);
   if (!data.events.length) throw new Error("No supported activity records were found in those files.");
@@ -110,19 +121,41 @@ export async function reviewRecords(store: Store, input: ReviewInput) {
   };
 }
 
+const REDACTED = "[redacted]";
+/** True when `edited` is `original` with spans deleted or replaced by [redacted]: what remains is a subsequence. */
+export function removalOnly(original: string, edited: string): boolean {
+  let at = 0;
+  for (const char of edited.split(REDACTED).join("")) {
+    at = original.indexOf(char, at);
+    if (at < 0) return false;
+    at += char.length;
+  }
+  return true;
+}
+
 export type ExportInput = {
   extraction_id: string; event_ids: string[]; edits?: Record<string, string>;
-  intent: "personal_export" | "sale_offer"; requested_uses?: RequestedUse[]; note?: string; confirm_review: boolean;
+  intent: "personal_export" | "sale_offer"; requested_uses?: RequestedUse[]; note?: string;
 };
-export async function prepareExport(store: Store, input: ExportInput) {
-  if (input.confirm_review !== true) throw new Error("Confirm that the selected, redacted records have been reviewed before exporting.");
+/** Builds the pack, then writes it only after the person approves it through `confirm`. */
+export async function prepareExport(store: Store, input: ExportInput, confirm: Confirm) {
   const edits = input.edits ?? {};
   if (Object.keys(edits).some(id => !input.event_ids.includes(id))) throw new Error("Edits must belong to selected records.");
   const data = await store.read<TraceImportResult>("extractions", input.extraction_id);
+  for (const [id, text] of Object.entries(edits)) {
+    const original = data.events.find(event => event.id === id);
+    if (original && !removalOnly(original.text, text)) throw new Error(`The edit for record ${id} adds or changes text. Edits may only delete text or replace it with ${REDACTED}.`);
+  }
   const pack = await buildTracePack(data, input.event_ids, edits, {
     intent: input.intent, requestedUses: input.requested_uses ?? [], note: input.note ?? "", reviewConfirmed: true,
   });
   const export_id = `exp_${randomUUID()}`;
+  await requireConsent(confirm, {
+    action: "export", destination: `local file ${store.path("exports", export_id)}`, sha256: pack.integrity.sha256,
+    records: pack.selection.events, conversations: pack.selection.conversations, intent: pack.intent,
+    uses: pack.offer?.requested_uses ?? [],
+    details: [`Edited records: ${Object.keys(edits).length}`, ...(pack.offer?.note ? [`Note: ${pack.offer.note}`] : [])],
+  });
   const path = await store.save("exports", export_id, pack);
   return {
     export_id, path, sha256: pack.integrity.sha256, selection: pack.selection,

@@ -72,7 +72,7 @@ export class IntakeStore {
     async pack(id: string, receiptHash?: string): Promise<TracePack> {
         const row = await this.row(id, receiptHash);
         if (!row.pack_bytes)
-            throw new HttpError(410, "This submission was withdrawn and its activity removed.");
+            throw new HttpError(410, "This submission was withdrawn or declined and its activity removed.");
         const chunks = await this.db.prepare("SELECT content_base64 FROM submission_chunks WHERE submission_id=? ORDER BY chunk_index").bind(id).all<{
             content_base64: string;
         }>();
@@ -150,6 +150,13 @@ export class IntakeStore {
             throw new HttpError(409, "This submission changed. Refresh before continuing.");
         return this.get(row.id, undefined, buyer);
     }
+    /** Saves a final state and deletes the pack chunks in one batch, releasing their quota. The receipt and decisions remain. */
+    private async saveWithoutContent(row: Row, value: SubmissionDetail | BuyerDetail, receiptHash?: string, buyer = false) {
+        const results = await this.db.batch([this.update(row, value, true), this.db.prepare("DELETE FROM submission_chunks WHERE submission_id=? AND EXISTS(SELECT 1 FROM submissions WHERE id=? AND version=? AND pack_bytes=0)").bind(row.id, row.id, row.version + 1)]);
+        if (results[0].meta.changes !== 1)
+            throw new HttpError(409, "This submission changed. Refresh before continuing.");
+        return this.get(row.id, receiptHash, buyer);
+    }
     async review(id: string, status: "under_review" | "declined", note: string) {
         const row = await this.row(id);
         const value = detail(row, true) as BuyerDetail;
@@ -159,7 +166,7 @@ export class IntakeStore {
         value.updated_at = now();
         if (note.trim())
             value.review_notes.push({ id: identifier("note_"), note, created_at: now() });
-        return this.save(row, value, true);
+        return status === "declined" ? this.saveWithoutContent(row, value, undefined, true) : this.save(row, value, true);
     }
     async offer(id: string, proposal: OfferPayload) {
         const row = await this.row(id);
@@ -188,7 +195,7 @@ export class IntakeStore {
         value.current_offer = offer;
         value.status = decision === "accept" ? "accepted_pending_agreement" : "declined";
         value.updated_at = now();
-        return this.save(row, value);
+        return decision === "decline" ? this.saveWithoutContent(row, value) : this.save(row, value);
     }
     async withdraw(id: string, receiptHash: string) {
         const row = await this.row(id, receiptHash);
@@ -201,9 +208,6 @@ export class IntakeStore {
         value.current_offer = value.offers.at(-1) ?? null;
         value.status = "withdrawn";
         value.updated_at = now();
-        const results = await this.db.batch([this.update(row, value, true), this.db.prepare("DELETE FROM submission_chunks WHERE submission_id=? AND EXISTS(SELECT 1 FROM submissions WHERE id=? AND version=? AND pack_bytes=0)").bind(id, id, row.version + 1)]);
-        if (results[0].meta.changes !== 1)
-            throw new HttpError(409, "This submission changed. Refresh before continuing.");
-        return this.get(id, receiptHash);
+        return this.saveWithoutContent(row, value, receiptHash);
     }
 }

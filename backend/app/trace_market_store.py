@@ -106,6 +106,11 @@ class SubmissionStore:
             ),
         )
 
+    @staticmethod
+    def _remove_content(db, sid):
+        """Drop pack content and release its quota; the receipt and decision history remain."""
+        db.execute("UPDATE submissions SET pack_json=NULL,pack_bytes=0 WHERE id=?", (sid,))
+
     def submit(self, pack, title, alias, receipt):
         payload = {
             "pack": pack,
@@ -180,7 +185,9 @@ class SubmissionStore:
             row = self._row(db, sid)
             self._receipt(row, receipt)
             if row["pack_json"] is None:
-                raise MarketError(410, "This pack was withdrawn and its content removed.")
+                raise MarketError(
+                    410, "This pack was withdrawn or declined and its content removed."
+                )
             return json.loads(row["pack_json"])
 
     def listing(self, status, offset, limit):
@@ -210,6 +217,8 @@ class SubmissionStore:
                     {"id": "note_" + secrets.token_urlsafe(12), "note": note, "created_at": now()}
                 )
             self._save(db, row, detail, notes)
+            if status == "declined":
+                self._remove_content(db, sid)
             return self._detail(self._row(db, sid), buyer=True)
 
     def offer(self, sid, proposal):
@@ -260,6 +269,8 @@ class SubmissionStore:
             detail["status"] = "accepted_pending_agreement" if decision == "accept" else "declined"
             detail["updated_at"] = now()
             self._save(db, row, detail)
+            if decision == "decline":
+                self._remove_content(db, sid)
             return self._detail(self._row(db, sid))
 
     def withdraw(self, sid, receipt):
@@ -274,5 +285,5 @@ class SubmissionStore:
                 detail["current_offer"] = detail["offers"][-1]
             detail["status"], detail["updated_at"] = "withdrawn", now()
             self._save(db, row, detail)
-            db.execute("UPDATE submissions SET pack_json=NULL,pack_bytes=0 WHERE id=?", (sid,))
+            self._remove_content(db, sid)
             return self._detail(self._row(db, sid))

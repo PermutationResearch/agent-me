@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { parseTracePack } from "../../frontend/src/tracePack";
 import type { TracePack } from "../../frontend/src/traceTypes";
 import { Store } from "./storage";
+import { requireConsent, type Confirm } from "./consent";
 
 type Receipt = {
   schema: "agent-me.mcp-receipt.v1"; base_url: string; export_id: string; pack_sha256: string;
@@ -9,7 +10,7 @@ type Receipt = {
 };
 export type SubmitInput = {
   export_id: string; expected_sha256: string; title: string; contributor_alias?: string;
-  confirm_submission: boolean; receipt_id?: string;
+  receipt_id?: string;
 };
 function endpoint(value: string): string {
   const url = new URL(value);
@@ -23,7 +24,8 @@ function metadata(value: string, maximum: number, label: string, empty = false):
 }
 async function request(base: string, path: string, token: string, body?: unknown) {
   return fetch(`${base}/api/v1/${path}`, {
-    method: body === undefined ? "GET" : "POST", signal: AbortSignal.timeout(30000),
+    // A redirect would resend the pack and receipt token to an origin endpoint() never checked.
+    method: body === undefined ? "GET" : "POST", signal: AbortSignal.timeout(30000), redirect: "error",
     headers: { Authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
@@ -35,9 +37,8 @@ function publicSubmission(value: unknown): Record<string, unknown> {
   return Object.fromEntries(keys.filter(key => key in row).map(key => [key, row[key]]));
 }
 
-/** The only network write: explicit reviewed export, exact checksum and user confirmation. */
-export async function submitExport(store: Store, input: SubmitInput, baseUrl: string) {
-  if (input.confirm_submission !== true) throw new Error("Ask the contributor to confirm sending this selected export before submission.");
+/** The only network write: explicit reviewed export, exact checksum and the person's approval through `confirm`. */
+export async function submitExport(store: Store, input: SubmitInput, baseUrl: string, confirm: Confirm) {
   const base = endpoint(baseUrl);
   const pack = await parseTracePack(await store.read<TracePack>("exports", input.export_id));
   if (pack.intent !== "sale_offer") throw new Error("Prepare a reviewed sale-offer export before submitting.");
@@ -45,12 +46,17 @@ export async function submitExport(store: Store, input: SubmitInput, baseUrl: st
   const title = metadata(input.title, 120, "title");
   const alias = metadata(input.contributor_alias ?? "", 80, "contributor alias", true);
   const receipt_id = input.receipt_id ?? `rcpt_${randomUUID()}`;
-  let receipt: Receipt;
-  if (input.receipt_id) {
-    receipt = await store.read<Receipt>("receipts", receipt_id);
+  let receipt = input.receipt_id ? await store.read<Receipt>("receipts", receipt_id) : undefined;
+  if (receipt) {
     if (receipt.base_url !== base || receipt.export_id !== input.export_id || receipt.pack_sha256 !== input.expected_sha256 || receipt.title !== title || receipt.contributor_alias !== alias) throw new Error("Retry the original submission with its original review service, export, title and alias.");
     if (receipt.submission_id) return submissionStatus(store, receipt_id, base);
-  } else {
+  }
+  await requireConsent(confirm, {
+    action: "submission", destination: `${base}/api/v1/trace-submissions`, sha256: pack.integrity.sha256,
+    records: pack.selection.events, conversations: pack.selection.conversations, intent: pack.intent,
+    uses: pack.offer?.requested_uses ?? [], details: [`Title: ${title}`, ...(alias ? [`Contributor alias: ${alias}`] : [])],
+  });
+  if (!receipt) {
     receipt = { schema: "agent-me.mcp-receipt.v1", base_url: base, export_id: input.export_id, pack_sha256: input.expected_sha256, title, contributor_alias: alias, access_token: randomBytes(32).toString("base64url"), submission_id: null };
     await store.save("receipts", receipt_id, receipt);
   }
