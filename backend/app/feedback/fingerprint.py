@@ -31,11 +31,80 @@ def normalize(text: str) -> str:
     return value[:120]
 
 
-def command_tokens(command: str) -> list[str]:
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+SEPARATORS = {";", "&&", "||", "&", ";;"}
+# Words that open or close a shell block rather than run a command.
+OPENERS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "(", "time"}
+NOT_COMMANDS = {"done", "fi", "esac", "}", ")", "for", "case", "select", "in"}
+# Pipeline stages that only reshape output; the command feeding them is the one that matters.
+FILTERS = {
+    "head",
+    "tail",
+    "cat",
+    "less",
+    "more",
+    "sort",
+    "uniq",
+    "wc",
+    "cut",
+    "tr",
+    "column",
+    "tee",
+}
+
+
+def _without_heredocs(command: str) -> str:
+    lines, end = [], None
+    for line in command.replace("\\\n", " ").splitlines():
+        if end is not None:
+            if line.strip() == end:
+                end = None
+            continue
+        lines.append(line)
+        marker = HEREDOC.search(line)
+        if marker:
+            end = marker.group(2)
+    return " ; ".join(lines)
+
+
+def _lex(text: str) -> list[str]:
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
     try:
-        return shlex.split(command, posix=True)
+        return list(lexer)
     except ValueError:
-        return command.split()
+        return text.split()
+
+
+def _split(tokens: list[str], separators: set[str]) -> list[list[str]]:
+    parts: list[list[str]] = [[]]
+    for token in tokens:
+        if token in separators:
+            parts.append([])
+        else:
+            parts[-1].append(token)
+    return parts
+
+
+def command_tokens(command: str) -> list[str]:
+    """Tokens of the statement whose status a compound command exits with.
+
+    That is the last statement of the script, and within its pipeline the last stage that
+    is not a pure output filter such as `| tail -5`.
+    """
+    statements = []
+    for statement in _split(_lex(_without_heredocs(command)), SEPARATORS):
+        while statement and statement[0] in OPENERS:
+            statement = statement[1:]
+        if statement and statement[0] not in NOT_COMMANDS:
+            statements.append(statement)
+    if not statements:
+        return []
+    stages = [stage for stage in _split(statements[-1], {"|", "|&"}) if stage]
+    if not stages:
+        return []
+    deciding = [stage for stage in stages if stage[0] not in FILTERS]
+    return (deciding or stages)[-1]
 
 
 def command_head(command: str, *, depth: int = 0) -> str:
@@ -59,9 +128,6 @@ def command_head(command: str, *, depth: int = 0) -> str:
                 tokens[index].startswith("-") or ASSIGNMENT.match(tokens[index])
             ):
                 index += 1
-            continue
-        if token == "cd" and index + 2 < len(tokens) and tokens[index + 2] == "&&":
-            index += 3
             continue
         if tokens[index : index + 3] == ["devenv", "shell", "--"]:
             index += 3

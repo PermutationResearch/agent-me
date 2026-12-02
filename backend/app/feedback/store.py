@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
-from .analyze import proposals
+from .analyze import proposals, recurring_groups
 from .detect import StreakState, frustration, matches_frustration, struggle_kind, update_streak
 from .diagnose import OfflineAnalyzer, valid_diagnosis
 from .export import preference_pairs, to_csv, to_jsonl
@@ -1061,8 +1061,10 @@ class FeedbackLog:
             "trigger": event["trigger"],
             "command": call["command"] if call else "",
             "command_head": call["command_head"] if call else "",
+            "tool": call["tool"] if call else "",
             "exit_code": call["exit_code"] if call else None,
             "stderr": call["stderr_tail"] if call else "",
+            "stdout": call["stdout_tail"] if call else "",
             "error_class": fingerprint["error_class"] if fingerprint else "",
             "agent_summary": event["agent_summary"] or "",
             "frustration_quote": event["frustration_quote"] or "",
@@ -1307,10 +1309,20 @@ class FeedbackLog:
 
     def analyze(self, *, min_count: int = 1, limit: int = 5) -> dict:
         index = {row["fingerprint_id"]: row for row in self.fingerprints(status="all")}
-        draft = proposals(self.export_events(), index, min_count=min_count, limit=limit)
+        events = self.export_events()
+        draft = proposals(events, index, min_count=min_count, limit=limit)
+        covered = {
+            event.get("primary_fingerprint")
+            for event in events
+            if event["diagnosis_status"] == "ok"
+        }
+        recurring = recurring_groups(self._recurring_failures(), self.analyzer, covered=covered)
+        groups = sorted(
+            draft["groups"] + recurring, key=lambda group: group["weight"], reverse=True
+        )
         saved = []
         with self._connect() as db:
-            for group in draft["groups"]:
+            for group in groups[:limit]:
                 existing = db.execute(
                     "SELECT * FROM improvements WHERE fingerprint_id IS ? AND prompt_version=? "
                     "AND status IN ('proposed','approved') ORDER BY created_at DESC LIMIT 1",
@@ -1349,6 +1361,50 @@ class FeedbackLog:
             "improvements": saved,
             "metrics": self.metrics(),
         }
+
+    def _recurring_failures(self) -> list[dict]:
+        """Open failure fingerprints with their call and session counts and latest call."""
+        with self._connect() as db:
+            counted = db.execute(
+                "SELECT t.fingerprint_id, COUNT(*) AS calls, "
+                "COUNT(DISTINCT t.session_id) AS sessions, "
+                "GROUP_CONCAT(t.tool_call_id) AS call_ids, MAX(t.tool_call_id) AS latest "
+                "FROM tool_calls t JOIN sessions s ON s.session_id=t.session_id "
+                "JOIN fingerprints f ON f.fingerprint_id=t.fingerprint_id "
+                "WHERE t.is_error=1 AND s.kind IN ('chat','agency','trace') "
+                "AND f.status='open' GROUP BY t.fingerprint_id"
+            ).fetchall()
+            rows = []
+            for row in counted:
+                call = db.execute(
+                    "SELECT t.*, s.prompt_version, s.harness_version, f.error_class "
+                    "FROM tool_calls t JOIN sessions s ON s.session_id=t.session_id "
+                    "JOIN fingerprints f ON f.fingerprint_id=t.fingerprint_id "
+                    "WHERE t.tool_call_id=?",
+                    (row["latest"],),
+                ).fetchone()
+                rows.append(
+                    {
+                        "fingerprint_id": row["fingerprint_id"],
+                        "calls": row["calls"],
+                        "sessions": row["sessions"],
+                        "call_ids": [int(item) for item in row["call_ids"].split(",")][-20:],
+                        "prompt_version": call["prompt_version"],
+                        "harness_version": call["harness_version"],
+                        "context": {
+                            "trigger": "recurring",
+                            "command": call["command"],
+                            "command_head": call["command_head"],
+                            "tool": call["tool"],
+                            "exit_code": call["exit_code"],
+                            "stderr": call["stderr_tail"],
+                            "stdout": call["stdout_tail"],
+                            "error_class": call["error_class"],
+                            "agent_summary": "",
+                        },
+                    }
+                )
+        return rows
 
     def improvements(self) -> list[dict]:
         with self._connect() as db:

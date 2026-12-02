@@ -8,7 +8,7 @@ from app.agency import Agency
 from app.agency_models import PermissionInput, ToolInvocation
 from app.agent_cli import main
 from app.feedback.detect import StreakState, frustration, update_streak
-from app.feedback.diagnose import FileAnalyzer, OfflineAnalyzer
+from app.feedback.diagnose import FileAnalyzer, OfflineAnalyzer, valid_diagnosis
 from app.feedback.export import guard, unguard
 from app.feedback.fingerprint import command_head, error_class, fingerprint_id, normalize
 from app.feedback.metrics import summarize
@@ -85,6 +85,127 @@ def test_missing_command_hint_names_the_binary_not_the_subcommand():
     )
     assert diagnosis["category"] == "command_not_found"
     assert "check that cargo is on PATH" in diagnosis["suggested_fix"], diagnosis["suggested_fix"]
+
+
+def test_command_head_names_the_statement_that_set_the_exit_code():
+    # Shapes taken from real agent sessions: a nonzero exit comes from the last statement,
+    # and a trailing filter such as `| tail` only shows output from the command before it.
+    heads = {
+        "cd /repo && cargo test 2>&1 | tail -5": "cargo test",
+        "cd /repo; ls -la target": "ls",
+        "python3 - <<'EOF'\nimport json\nprint(1)\nEOF": "python3",
+        "for f in a b; do grep -n x $f; done": "grep",
+        "echo start && git branch --show-current": "git branch",
+        "grep -rn foo src | head -5": "grep",
+        "cd /repo && \\\n  npm test": "npm test",
+    }
+    for command, head in heads.items():
+        assert command_head(command) == head, (command, command_head(command))
+
+
+def test_offline_diagnosis_names_failures_seen_in_real_agent_sessions():
+    analyzer = OfflineAnalyzer()
+    cases = [
+        (
+            "Edit",
+            "Edit",
+            None,
+            "<tool_use_error>File has not been read yet. Read it first "
+            "before writing to it.</tool_use_error>",
+            "tool_protocol",
+            "Read",
+        ),
+        (
+            "Bash",
+            "cd",
+            None,
+            "<tool_use_error>InputValidationError: Bash failed due to the "
+            "following issue: An unexpected parameter",
+            "tool_protocol",
+            "schema",
+        ),
+        (
+            "Read",
+            "Read",
+            None,
+            "File does not exist. Note: your current working directory is ~/repo.",
+            "wrong_cwd_or_path",
+            "exists",
+        ),
+        (
+            "Bash",
+            "cat",
+            1,
+            "cat: notes.txt: No such file or directory",
+            "wrong_cwd_or_path",
+            "exists",
+        ),
+        (
+            "Bash",
+            "ls",
+            None,
+            "Permission to use Bash with command ls node_modules has been denied.",
+            "blocked_by_policy",
+            "denied",
+        ),
+        (
+            "Bash",
+            "find",
+            None,
+            "find from '~/repo/.git' was blocked by a deny rule.",
+            "blocked_by_policy",
+            "denied",
+        ),
+        (
+            "Bash",
+            "rm",
+            None,
+            "Permission for this action was denied by the Claude Code auto mode classifier.",
+            "blocked_by_policy",
+            "denied",
+        ),
+        (
+            "Read",
+            "Read",
+            None,
+            "PreToolUse:Read hook error: MEMORY.md is already in context",
+            "blocked_by_policy",
+            "hook",
+        ),
+        (
+            "Bash",
+            "python3",
+            1,
+            "Traceback (most recent call last):\nModuleNotFoundError: No module named 'yaml'",
+            "missing_dependency",
+            "yaml",
+        ),
+        ("Bash", "grep", 1, "", "no_error_text", "No harness sentence"),
+    ]
+    merged = analyzer.diagnose(
+        {
+            "tool": "Bash",
+            "command_head": "python3",
+            "exit_code": 1,
+            "stderr": "",
+            "stdout": "ModuleNotFoundError: No module named 'yaml'",
+            "error_class": "other|",
+        }
+    )
+    assert merged["category"] == "missing_dependency", merged
+    for tool, head, exit_code, stderr, category, phrase in cases:
+        diagnosis = analyzer.diagnose(
+            {
+                "tool": tool,
+                "command_head": head,
+                "exit_code": exit_code,
+                "stderr": stderr,
+                "error_class": f"{exit_code if exit_code is not None else 'other'}|",
+            }
+        )
+        assert valid_diagnosis({k: v for k, v in diagnosis.items()}), diagnosis
+        assert diagnosis["category"] == category, (stderr, diagnosis)
+        assert phrase in diagnosis["suggested_fix"], (stderr, diagnosis["suggested_fix"])
 
 
 def test_streak_and_frustration_rules_are_deterministic():
@@ -272,6 +393,18 @@ def test_struggle_detectors_fire_once_per_turn(tmp_path):
     )
 
 
+def test_repeating_a_successful_call_is_not_a_retry_loop(tmp_path):
+    # Status tools such as a plan update are called with the same input and give the same
+    # answer many times in a healthy session; only repeated failures make a retry loop.
+    recorder = log(tmp_path, backstop=False, retry_n=3)
+    session = recorder.start_session()["session_id"]
+    for _ in range(4):
+        fired = recorder.record_call(
+            session, tool="update_plan", command="update_plan", exit_code=0, stdout="Plan updated."
+        )
+        assert fired["feedback_id"] is None, fired
+
+
 def test_frustration_interview_waits_until_a_tool_has_run_and_then_cools_down(tmp_path):
     recorder = log(tmp_path)
     session = recorder.start_session()["session_id"]
@@ -284,6 +417,32 @@ def test_frustration_interview_waits_until_a_tool_has_run_and_then_cools_down(tm
     assert done["interview_status"] == "complete"
     assert done["trigger"] == "user_frustration"
     assert recorder.note("ugh", session)["interview_required"] is False
+
+
+def test_analyze_proposes_a_fix_for_a_failure_that_recurs_across_sessions(tmp_path):
+    # One failure per session never opens a streak diagnosis, yet the same mistake in three
+    # sessions is the clearest thing to fix in the instructions.
+    recorder = log(tmp_path)
+    for _ in range(3):
+        session = recorder.start_session()["session_id"]
+        recorder.record_call(session, tool="Read", command="Read", exit_code=0)
+        recorder.record_call(
+            session,
+            tool="Edit",
+            command="Edit input:ghijkl",
+            exit_code=None,
+            outcome="nonzero",
+            stderr="File has not been read yet. Read it first before writing to it.",
+        )
+    for _ in range(2):
+        # A search that finds nothing exits 1 with no message: nothing to change.
+        session = recorder.start_session()["session_id"]
+        recorder.record_call(session, tool="bash", command="grep -rn x src", exit_code=1)
+    assert recorder.events() == []
+    [proposal] = recorder.analyze()["improvements"]
+    assert "Read a file before it edits" in proposal["proposed_edit"], proposal
+    assert proposal["provenance"]["sessions"] == 3, proposal
+    assert recorder.analyze()["improvements"] == [proposal]
 
 
 def test_external_diagnosis_plugin_and_improvement_observation(tmp_path):

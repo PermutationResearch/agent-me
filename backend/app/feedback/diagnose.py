@@ -22,6 +22,9 @@ CATEGORIES = {
     "model_misreasoning",
     "wrong_result_user_reported",
     "harness_bug",
+    "blocked_by_policy",
+    "tool_protocol",
+    "no_error_text",
     "other",
 }
 FIX_TARGETS = {
@@ -81,8 +84,52 @@ def offline_prefill(context: dict) -> str:
     return text[:2048]
 
 
+# Error text checked in order. Each pattern was taken from failures in real agent sessions;
+# the key picks the sentence in OfflineAnalyzer.sentence.
+TEXT_RULES = (
+    (r"PreToolUse:\S+ hook error|hook (?:error|blocked)", "blocked_by_policy", "hook"),
+    (
+        r"Permission to use .+ has been denied|blocked by a deny rule|"
+        r"denied by (?:the )?Claude Code auto mode classifier|denied by a built-in .*safety check|"
+        r"in a directory that is denied",
+        "blocked_by_policy",
+        "permission",
+    ),
+    (r"\[Tool call interrupted", "session_state_lost", "interrupted"),
+    (r"has not been read yet", "tool_protocol", "read_first"),
+    (
+        r"InputValidationError|unexpected parameter|invalid (?:arguments|params)",
+        "tool_protocol",
+        "schema",
+    ),
+    (
+        r"ModuleNotFoundError|No module named|Cannot find module|cannot find package",
+        "missing_dependency",
+        "module",
+    ),
+    (r"command not found", "command_not_found", "command"),
+    (r"No such file or directory|does not exist|not a directory", "wrong_cwd_or_path", "path"),
+    (r"permission denied|operation not permitted", "permission_denied", "permission_os"),
+    (r"timeout|timed out", "timeout", "timeout"),
+)
+TARGETS = {
+    "blocked_by_policy": "system_prompt",
+    "tool_protocol": "system_prompt",
+    "missing_dependency": "environment_setup",
+    "command_not_found": "system_prompt",
+    "wrong_cwd_or_path": "system_prompt",
+    "permission_denied": "environment_setup",
+    "timeout": "bash_tool_description",
+    "output_truncated_or_misread": "bash_tool_description",
+    "session_state_lost": "harness_executor",
+    "wrong_result_user_reported": "system_prompt",
+}
+MODULE = re.compile(r"No module named '([^']+)'|Cannot find (?:module|package) '([^']+)'")
+NO_SENTENCE = "No harness sentence is justified by the measured evidence."
+
+
 class OfflineAnalyzer:
-    """Map measured exit class and stderr onto one diagnosis. No network."""
+    """Map measured exit class and error text onto one diagnosis. No network."""
 
     name = "offline"
 
@@ -90,52 +137,34 @@ class OfflineAnalyzer:
         return offline_prefill(context)
 
     def diagnose(self, context: dict) -> dict:
-        stderr = context.get("stderr") or ""
+        # A command run with `2>&1` reports its error on stdout.
+        stderr = context.get("stderr") or context.get("stdout") or ""
         prefix = (context.get("error_class") or "other|").split("|", 1)[0]
-        category, target = {
-            "127": ("command_not_found", "system_prompt"),
-            "126": ("permission_denied", "environment_setup"),
-            "timeout": ("timeout", "bash_tool_description"),
-            "output_limit": ("output_truncated_or_misread", "bash_tool_description"),
-            "session_died": ("session_state_lost", "harness_executor"),
-        }.get(prefix, ("other", "none"))
-        if re.search(r"not found|no such file", stderr, re.I):
-            category, target = "command_not_found", "system_prompt"
-        elif re.search(r"permission denied", stderr, re.I):
-            category, target = "permission_denied", "environment_setup"
-        elif re.search(r"timeout|timed out", stderr, re.I):
-            category, target = "timeout", "bash_tool_description"
-        elif context.get("trigger") in {"user_bad", "user_frustration"} and category == "other":
-            category, target = "wrong_result_user_reported", "system_prompt"
-        head = context.get("command_head") or "the command"
-        # command_head keeps a subcommand ("cargo build"); only the binary is looked up on PATH.
-        binary = (context.get("command_head") or "").split(" ", 1)[0] or "the command"
-        suggested = {
-            "command_not_found": (
-                f"Tell the harness to check that {binary} is on PATH, "
-                "and to use the project environment before retrying."
-            ),
-            "permission_denied": (
-                f"Tell the harness that {head} was denied permission, "
-                "and not to retry the same command unchanged."
-            ),
-            "timeout": (
-                f"Tell the harness to raise the timeout or narrow the work before rerunning {head}."
-            ),
-            "output_truncated_or_misread": (
-                "Tell the harness to filter command output instead of reading a truncated stream."
-            ),
-            "session_state_lost": (
-                "Tell the harness that the shell session restarted "
-                "and its working directory was reset."
-            ),
-            "wrong_result_user_reported": (
-                "Tell the harness to treat the confirmed problem "
-                "and desired outcome as the success test."
-            ),
-        }.get(category, "No harness sentence is justified by the measured evidence.")
-        claim = "no_claim" if not (context.get("agent_summary") or "").strip() else "partly_wrong"
+        category, key = {
+            "127": ("command_not_found", "command"),
+            "126": ("permission_denied", "permission_os"),
+            "timeout": ("timeout", "timeout"),
+            "output_limit": ("output_truncated_or_misread", "output"),
+            "session_died": ("session_state_lost", "session"),
+        }.get(prefix, ("other", None))
         evidence = stderr.strip().splitlines()[-1] if stderr.strip() else "No stderr was recorded."
+        for pattern, rule_category, rule_key in TEXT_RULES:
+            found = re.search(pattern, stderr, re.I)
+            if found:
+                category, key = rule_category, rule_key
+                line_start = stderr.rfind("\n", 0, found.start()) + 1
+                line_end = stderr.find("\n", found.end())
+                evidence = stderr[line_start : line_end if line_end >= 0 else None].strip()
+                break
+        if category == "other":
+            if context.get("trigger") in {"user_bad", "user_frustration"}:
+                category, key = "wrong_result_user_reported", "user"
+            elif not stderr.strip():
+                category, key = "no_error_text", "silent"
+        suggested = self.sentence(key, context, stderr)
+        target = TARGETS.get(category, "none") if suggested != NO_SENTENCE else "none"
+        head = context.get("command_head") or "the command"
+        claim = "no_claim" if not (context.get("agent_summary") or "").strip() else "partly_wrong"
         return {
             "category": category,
             "root_cause_hypothesis": f"{category} while running {head}.",
@@ -143,8 +172,65 @@ class OfflineAnalyzer:
             "agent_claim_assessment": claim,
             "fix_target": target,
             "suggested_fix": suggested,
-            "confidence": "low" if category == "other" else "medium",
+            "confidence": "medium" if target != "none" else "low",
         }
+
+    @staticmethod
+    def sentence(key: str | None, context: dict, stderr: str) -> str:
+        head = context.get("command_head") or "the command"
+        tool = context.get("tool") or ""
+        what = f"{tool} ({head})" if tool and head and head != tool else (tool or head)
+        # command_head keeps a subcommand ("cargo build"); only the binary is looked up on PATH.
+        binary = (context.get("command_head") or "").split(" ", 1)[0] or "the command"
+        module = MODULE.search(stderr)
+        name = next((group for group in module.groups() if group), "") if module else ""
+        return {
+            "hook": (
+                f"A hook rejected {what}. State that hook's rule in the instructions so the "
+                "agent follows it before making the call."
+            ),
+            "permission": (
+                f"The permission rules denied {what}. List the commands and paths the agent may "
+                "not use, so it stops attempting them."
+            ),
+            "read_first": (
+                f"Tell the agent to Read a file before it edits or writes it with {tool or head}."
+            ),
+            "schema": (
+                f"Tell the agent to check {tool or head}'s parameter schema before calling it; "
+                "the call was rejected as invalid input."
+            ),
+            "module": (
+                f"Tell the agent which environment has {name or 'the missing module'} installed, "
+                f"or to install it, before running {head}."
+            ),
+            "command": (
+                f"Tell the harness to check that {binary} is on PATH, "
+                "and to use the project environment before retrying."
+            ),
+            "path": (
+                f"Tell the agent to check that a path exists (list or glob it) before {head} "
+                "uses it, and which directory it works in."
+            ),
+            "permission_os": (
+                f"Tell the harness that {head} was denied permission, "
+                "and not to retry the same command unchanged."
+            ),
+            "timeout": (
+                f"Tell the harness to raise the timeout or narrow the work before rerunning {head}."
+            ),
+            "output": (
+                "Tell the harness to filter command output instead of reading a truncated stream."
+            ),
+            "session": (
+                "Tell the harness that the shell session restarted "
+                "and its working directory was reset."
+            ),
+            "user": (
+                "Tell the harness to treat the confirmed problem "
+                "and desired outcome as the success test."
+            ),
+        }.get(key or "", NO_SENTENCE)
 
 
 class FileAnalyzer:

@@ -168,6 +168,8 @@ def _call(tool, command, started, finished, use_id, block, detail) -> ToolCall:
     )
     if isinstance(detail, dict) and detail.get("interrupted") is True:
         exit_code, outcome = None, "interrupted"
+    elif block.get("is_error") is True and body.startswith("[Tool call interrupted"):
+        exit_code, outcome = None, "interrupted"
     elif block.get("is_error") is True:
         match = EXIT_CODE.match(body)
         exit_code, outcome = (int(match.group(1)) if match else None), "nonzero"

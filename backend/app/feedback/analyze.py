@@ -4,6 +4,13 @@ from __future__ import annotations
 
 import math
 
+from .diagnose import NO_SENTENCE, valid_diagnosis
+
+
+def _actionable(diagnosis: dict) -> bool:
+    """False when the analyzer found nothing to change; such a proposal is only noise."""
+    return (diagnosis.get("suggested_fix") or "").strip() not in {"", NO_SENTENCE}
+
 
 def _weight(event: dict, fingerprint_count: int) -> float:
     status = event.get("interview_status")
@@ -31,8 +38,10 @@ def proposals(
         count = fingerprints.get(key, {}).get("count", len(grouped))
         if count < min_count:
             continue
-        weight = sum(_weight(event, count) for event in grouped)
         diagnosis = grouped[0].get("diagnosis") or {}
+        if not _actionable(diagnosis):
+            continue
+        weight = sum(_weight(event, count) for event in grouped)
         fingerprint = fingerprints.get(key, {})
         ranked.append(
             {
@@ -66,3 +75,50 @@ def proposals(
         )
     ranked.sort(key=lambda item: item["weight"], reverse=True)
     return {"skipped_diagnoses": skipped, "groups": ranked[:limit]}
+
+
+def recurring_groups(rows: list[dict], analyzer, *, covered: set, min_sessions: int = 2) -> list:
+    """Draft a fix for each failure fingerprint seen in several sessions.
+
+    A single failure per session never opens a streak diagnosis, so without this a mistake the
+    agent repeats every day would never be proposed. `rows` carry the fingerprint's counts and
+    the diagnosis context of its latest call.
+    """
+    groups = []
+    for row in rows:
+        if row["fingerprint_id"] in covered or row["sessions"] < min_sessions:
+            continue
+        diagnosis = analyzer.diagnose(row["context"])
+        if not valid_diagnosis(diagnosis) or not _actionable(diagnosis):
+            continue
+        weight = math.log(1 + row["calls"]) * row["sessions"]
+        groups.append(
+            {
+                "fingerprint_id": row["fingerprint_id"],
+                "weight": weight,
+                "events": 0,
+                "event_ids": [],
+                "prompt_version": row["prompt_version"],
+                "harness_version": row["harness_version"],
+                "root_cause": diagnosis["root_cause_hypothesis"],
+                "proposed_edit": diagnosis["suggested_fix"],
+                "rationale": (
+                    f"Recurring failure: {row['calls']} call(s) across {row['sessions']} "
+                    f"session(s); category {diagnosis['category']}."
+                ),
+                "predicted_outcome": f"Fingerprint {row['fingerprint_id']} does not recur under "
+                "the edited harness.",
+                "regression": False,
+                "provenance": {
+                    "analyzer": getattr(analyzer, "name", "offline"),
+                    "event_ids": [],
+                    "tool_call_ids": row["call_ids"],
+                    "calls": row["calls"],
+                    "sessions": row["sessions"],
+                    "prompt_version": row["prompt_version"],
+                    "harness_version": row["harness_version"],
+                    "weight": weight,
+                },
+            }
+        )
+    return groups

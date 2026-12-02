@@ -128,6 +128,9 @@ def retry_loop(calls: list[dict], retry_n: int = 3) -> bool:
     if len(similar) < retry_n:
         return False
     errors = sum(1 for call in similar if call["is_error"])
+    if errors == 0:
+        # The same successful call with the same answer is a status check, not a retry.
+        return False
     hashes = [call["output_hash"] for call in similar]
     repeated_output = any(hashes.count(item) >= 2 for item in set(hashes))
     return errors >= 2 or repeated_output
