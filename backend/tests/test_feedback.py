@@ -98,6 +98,7 @@ def test_command_head_names_the_statement_that_set_the_exit_code():
         "echo start && git branch --show-current": "git branch",
         "grep -rn foo src | head -5": "grep",
         "cd /repo && \\\n  npm test": "npm test",
+        "~/.cargo/bin/cargo build --release": "cargo build",
     }
     for command, head in heads.items():
         assert command_head(command) == head, (command, command_head(command))
@@ -443,6 +444,54 @@ def test_analyze_proposes_a_fix_for_a_failure_that_recurs_across_sessions(tmp_pa
     assert "Read a file before it edits" in proposal["proposed_edit"], proposal
     assert proposal["provenance"]["sessions"] == 3, proposal
     assert recorder.analyze()["improvements"] == [proposal]
+
+
+def test_repairs_export_pairs_a_failed_command_with_the_agents_own_fix(tmp_path):
+    recorder = log(tmp_path)
+    session = recorder.start_session()["session_id"]
+    call = recorder.record_call
+    call(
+        session,
+        tool="Bash",
+        command="cargo build",
+        exit_code=127,
+        stderr="cargo: command not found",
+    )
+    call(session, tool="Bash", command="ls", exit_code=0, stdout="Cargo.toml")
+    call(session, tool="Bash", command="cd /repo && ~/.cargo/bin/cargo build", exit_code=0)
+    # Same program, different task: not a fix.
+    call(
+        session,
+        tool="Bash",
+        command="python3 scripts/report.py --month 11",
+        exit_code=1,
+        stderr="KeyError: 'total'",
+    )
+    call(session, tool="Bash", command="python3 -c 'print(1)'", exit_code=0)
+    # An identical retry that passes fixed nothing the agent did, so it is not a pair.
+    call(session, tool="Bash", command="npm test", exit_code=1, stderr="1 failing")
+    call(session, tool="Bash", command="npm test", exit_code=0)
+    # Non-shell inputs are digests, not something to learn from.
+    call(
+        session,
+        tool="Edit",
+        command="Edit input:ghijklmnopqr",
+        exit_code=None,
+        outcome="nonzero",
+        stderr="File has not been read yet.",
+    )
+    call(session, tool="Edit", command="Edit input:rqponmlkjihg", exit_code=0)
+    other = recorder.start_session()["session_id"]
+    call(session, tool="Bash", command="pytest tests/a.py", exit_code=1, stderr="E   assert 1 == 2")
+    call(other, tool="Bash", command="pytest tests/a.py -x", exit_code=0)
+    exported = recorder.write_export("repairs")
+    rows = [json.loads(line) for line in Path(exported["path"]).read_text().splitlines()]
+    assert exported["pairs"] == 1, exported
+    [pair] = rows
+    assert pair["failed_command"] == "cargo build", pair
+    assert pair["error"] == "cargo: command not found", pair
+    assert pair["fixed_command"] == "cd /repo && ~/.cargo/bin/cargo build", pair
+    assert stat.S_IMODE(os.stat(exported["path"]).st_mode) == 0o600
 
 
 def test_external_diagnosis_plugin_and_improvement_observation(tmp_path):

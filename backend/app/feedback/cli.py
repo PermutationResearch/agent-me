@@ -79,7 +79,7 @@ def add_feedback_parser(commands) -> None:
     gate.add_argument("--harness", type=Path, required=True)
     gate.add_argument("--baseline", type=Path)
     export = sub.add_parser("export")
-    export.add_argument("--format", choices=("jsonl", "csv", "pairs"), default="jsonl")
+    export.add_argument("--format", choices=("jsonl", "csv", "pairs", "repairs"), default="jsonl")
     export.add_argument("--out", type=Path)
     export.add_argument("--since")
     collect = sub.add_parser("gc")

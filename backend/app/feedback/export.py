@@ -5,7 +5,9 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 
+from .fingerprint import normalize, program_words
 from .redact import Redactor
 
 FORMULA = set("=+-@\t\r'")
@@ -148,3 +150,55 @@ def preference_pairs(events: list[dict], redactor: Redactor) -> str:
             )
         )
     return "\n".join(lines) + ("\n" if lines else "")
+
+
+# A non-shell call is recorded as "<tool> input:<digest>"; there is no command to learn from.
+DIGEST_COMMAND = re.compile(r" input:[g-v]{12}$")
+REPAIR_WINDOW = 6
+# A fix is a variation of the failed command. Below this word overlap the two calls were
+# usually different tasks that end with the same program, such as a closing `ls`.
+REPAIR_SIMILARITY = 0.5
+
+
+def _similarity(left: str, right: str) -> float:
+    a = set(normalize(program_words(left)).split())
+    b = set(normalize(program_words(right)).split())
+    return len(a & b) / len(a | b) if a | b else 1.0
+
+
+def repair_pairs(calls: list[dict], redactor: Redactor) -> list[dict]:
+    """Pair each failed shell command with the agent's own fix later in the same session.
+
+    `calls` are ordered by session, then sequence. The fix is the next successful call of the
+    same program (same command head) within REPAIR_WINDOW calls, if its command differs: an
+    identical retry that passes says nothing about what was wrong.
+    """
+    pairs = []
+    for index, failed in enumerate(calls):
+        if not failed["is_error"] or failed["outcome"] in {"interrupted", "denied", "trace"}:
+            continue
+        if DIGEST_COMMAND.search(failed["command"]):
+            continue
+        for fix in calls[index + 1 : index + 1 + REPAIR_WINDOW]:
+            if fix["session_id"] != failed["session_id"]:
+                break
+            if fix["command_head"] != failed["command_head"]:
+                continue
+            if _similarity(failed["command"], fix["command"]) < REPAIR_SIMILARITY:
+                continue
+            if fix["is_error"] or fix["command"] == failed["command"]:
+                break
+            error = failed["stderr_tail"] or failed["stdout_tail"] or ""
+            pairs.append(
+                {
+                    "tool": failed["tool"],
+                    "failed_command": redactor.redact(failed["command"])[0],
+                    "exit_code": failed["exit_code"],
+                    "error": redactor.redact(error)[0],
+                    "fixed_command": redactor.redact(fix["command"])[0],
+                    "fingerprint_id": failed["fingerprint_id"] or "",
+                    "prompt_version": failed["prompt_version"],
+                }
+            )
+            break
+    return pairs

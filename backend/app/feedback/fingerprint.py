@@ -86,6 +86,15 @@ def _split(tokens: list[str], separators: set[str]) -> list[list[str]]:
     return parts
 
 
+def program_words(command: str) -> str:
+    """The command with each statement's program reduced to its name (`~/bin/cargo` -> `cargo`)."""
+    words = []
+    for part in _split(_lex(_without_heredocs(command)), SEPARATORS | {"|", "|&"}):
+        if part:
+            words.append(" ".join([part[0].rstrip("/").rsplit("/", 1)[-1], *part[1:]]))
+    return " ".join(words)
+
+
 def command_tokens(command: str) -> list[str]:
     """Tokens of the statement whose status a compound command exits with.
 
@@ -142,7 +151,8 @@ def command_head(command: str, *, depth: int = 0) -> str:
         break
     if index >= len(tokens):
         return ""
-    head = tokens[index]
+    # `~/.cargo/bin/cargo` and `cargo` are one program; the path is not part of the failure.
+    head = tokens[index].rstrip("/").rsplit("/", 1)[-1] or tokens[index]
     if head in SUBCOMMANDS and index + 1 < len(tokens) and not tokens[index + 1].startswith("-"):
         return f"{head} {tokens[index + 1]}"
     return head

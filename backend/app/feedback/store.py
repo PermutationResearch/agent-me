@@ -21,7 +21,7 @@ from uuid import uuid4
 from .analyze import proposals, recurring_groups
 from .detect import StreakState, frustration, matches_frustration, struggle_kind, update_streak
 from .diagnose import OfflineAnalyzer, valid_diagnosis
-from .export import preference_pairs, to_csv, to_jsonl
+from .export import preference_pairs, repair_pairs, to_csv, to_jsonl
 from .fingerprint import command_head, error_class, fingerprint_id, normalize
 from .harness import AGENCY_HARNESS, DEFAULT_HARNESS, prompt_version
 from .metrics import summarize
@@ -1550,7 +1550,15 @@ class FeedbackLog:
 
     def write_export(self, fmt: str, path: str | None = None, *, since: str | None = None) -> dict:
         events = self.export_events(since=since)
-        if fmt == "csv":
+        counts = {"events": len(events)}
+        if fmt == "repairs":
+            pairs = repair_pairs(self._ordered_calls(since=since), self.redactor)
+            body = "".join(
+                json.dumps(pair, ensure_ascii=False, sort_keys=True) + "\n" for pair in pairs
+            )
+            name = "repairs.jsonl"
+            counts = {"pairs": len(pairs)}
+        elif fmt == "csv":
             body = to_csv(events, self.redactor)
             name = "feedback.csv"
         elif fmt == "pairs":
@@ -1560,7 +1568,7 @@ class FeedbackLog:
             body = to_jsonl(events, self.redactor)
             name = "feedback.jsonl"
         else:
-            raise ValueError("Export format must be jsonl, csv, or pairs")
+            raise ValueError("Export format must be jsonl, csv, pairs, or repairs")
         target = Path(path) if path else self.root / name
         if target.is_symlink():
             raise ValueError("Export path must not be a symbolic link")
@@ -1572,7 +1580,22 @@ class FeedbackLog:
         finally:
             os.close(descriptor)
         target.chmod(0o600)
-        return {"format": fmt, "path": str(target), "events": len(events)}
+        return {"format": fmt, "path": str(target), **counts}
+
+    def _ordered_calls(self, *, since: str | None = None) -> list[dict]:
+        with self._connect() as db:
+            return [
+                dict(row)
+                for row in db.execute(
+                    "SELECT t.session_id, t.seq, t.tool, t.command, t.command_head, t.is_error, "
+                    "t.outcome, t.exit_code, t.stderr_tail, t.stdout_tail, t.fingerprint_id, "
+                    "s.prompt_version FROM tool_calls t "
+                    "JOIN sessions s ON s.session_id=t.session_id "
+                    "WHERE s.kind IN ('chat','agency','trace') AND (? IS NULL OR t.ts>=?) "
+                    "ORDER BY t.session_id, t.seq",
+                    (since, since),
+                )
+            ]
 
     def gc(
         self, *, as_of: str | None = None, retention_days: int = 30, feedback_days: int = 365
