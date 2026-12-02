@@ -8,7 +8,7 @@ from app.agency import Agency
 from app.agency_models import PermissionInput, ToolInvocation
 from app.agent_cli import main
 from app.feedback.detect import StreakState, frustration, update_streak
-from app.feedback.diagnose import FileAnalyzer
+from app.feedback.diagnose import FileAnalyzer, OfflineAnalyzer
 from app.feedback.export import guard, unguard
 from app.feedback.fingerprint import command_head, error_class, fingerprint_id, normalize
 from app.feedback.metrics import summarize
@@ -73,6 +73,18 @@ def test_fingerprints_ignore_paths_numbers_and_wrappers():
     assert fingerprint_id(left, "bash script") == fingerprint_id(right, "bash script")
     assert normalize("Error 12 at /tmp/a") == normalize("Error 99 at /var/b")
     assert normalize(normalize("Error 12 at /tmp/a")) == normalize("Error 12 at /tmp/a")
+
+
+def test_missing_command_hint_names_the_binary_not_the_subcommand():
+    diagnosis = OfflineAnalyzer().diagnose(
+        {
+            "command_head": "cargo build",
+            "error_class": "127|cargo: command not found",
+            "stderr": "cargo: command not found",
+        }
+    )
+    assert diagnosis["category"] == "command_not_found"
+    assert "check that cargo is on PATH" in diagnosis["suggested_fix"], diagnosis["suggested_fix"]
 
 
 def test_streak_and_frustration_rules_are_deterministic():

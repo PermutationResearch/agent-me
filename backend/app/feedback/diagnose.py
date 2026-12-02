@@ -108,9 +108,11 @@ class OfflineAnalyzer:
         elif context.get("trigger") in {"user_bad", "user_frustration"} and category == "other":
             category, target = "wrong_result_user_reported", "system_prompt"
         head = context.get("command_head") or "the command"
+        # command_head keeps a subcommand ("cargo build"); only the binary is looked up on PATH.
+        binary = (context.get("command_head") or "").split(" ", 1)[0] or "the command"
         suggested = {
             "command_not_found": (
-                f"Tell the harness to check that {head} is on PATH, "
+                f"Tell the harness to check that {binary} is on PATH, "
                 "and to use the project environment before retrying."
             ),
             "permission_denied": (
