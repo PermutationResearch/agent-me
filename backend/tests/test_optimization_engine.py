@@ -32,7 +32,7 @@ class DeterministicModel:
         return "```\nCite evidence and state uncertainty.\n```"
 
 
-def dataset():
+def dataset(test_cases=3):
     def case(key):
         return {
             "id": key,
@@ -44,7 +44,7 @@ def dataset():
         "splits": {
             "train": [case("training-one"), case("training-two"), case("training-three")],
             "validation": [case("validation-one")],
-            "test": [case("HELDOUT-MARKER")],
+            "test": [case(f"HELDOUT-MARKER-{n}") for n in range(test_cases)],
         }
     }
 
@@ -60,13 +60,51 @@ def test_real_gepa_improves_candidate_without_reflecting_on_heldout_cases():
         model=model,
     )
     assert result["best_artifact"] == "Cite evidence and state uncertainty."
-    assert result["baseline_test_score"] == 0.2
-    assert result["candidate_test_score"] == 0.9
+    assert result["baseline_test_score"] == pytest.approx(0.2)
+    assert result["candidate_test_score"] == pytest.approx(0.9)
     assert result["improved"] is True
+    assert result["improved_reason"] == "margin_and_sample_met"
+    assert result["adoptable"] is True
+    assert result["test_examples"] == 3
     assert result["scoring"] == "model_judge"
     assert model.reflections
     assert all("HELDOUT-MARKER" not in prompt for prompt in model.reflections)
     assert result["model_calls"] > result["metric_calls"] > 0
+
+
+@pytest.mark.skipif(importlib.util.find_spec("gepa") is None, reason="GEPA extra is not installed")
+def test_improvement_is_unknown_when_the_held_out_set_is_too_small():
+    module = engine()
+    result = module.execute(
+        seed="Be helpful.",
+        objective="Ground answers.",
+        dataset=dataset(test_cases=module.MIN_TEST_EXAMPLES - 1),
+        max_metric_calls=10,
+        model=DeterministicModel(),
+    )
+    # The candidate genuinely scores higher, but two held-out tasks cannot establish it.
+    assert result["candidate_test_score"] > result["baseline_test_score"]
+    assert result["improved"] is None
+    assert result["improved_reason"] == "insufficient_test_examples"
+    assert result["adoptable"] is False
+    assert result["test_examples"] == module.MIN_TEST_EXAMPLES - 1
+    assert "no improvement is claimed" in result["recommendation"]
+
+
+@pytest.mark.parametrize(
+    ("distinct", "baseline", "candidate", "examples", "expected"),
+    [
+        (False, 0.5, None, 9, (False, "original_retained")),
+        (True, 0.2, 0.9, 2, (None, "insufficient_test_examples")),
+        (True, 0.5, 0.5, 9, (False, "no_gain")),
+        (True, 0.5, 0.4, 9, (False, "no_gain")),
+        (True, 0.5, 0.54, 9, (None, "gain_below_margin")),
+        (True, 0.5, 0.55, 9, (True, "margin_and_sample_met")),
+        (True, 0.5, 0.9, 3, (True, "margin_and_sample_met")),
+    ],
+)
+def test_verdict_requires_sample_size_and_margin(distinct, baseline, candidate, examples, expected):
+    assert engine().verdict(distinct, baseline, candidate, examples) == expected
 
 
 @pytest.mark.parametrize(
@@ -130,7 +168,7 @@ def test_original_retention_has_no_copied_candidate_score():
         model=WorseRewrite(),
     )
     assert result["comparison_status"] == "original_retained"
-    assert result["baseline_test_score"] == 0.8
+    assert result["baseline_test_score"] == pytest.approx(0.8)
     assert result["candidate_test_score"] is None
     assert result["improved"] is False
     assert result["search_summary"]["proposals_generated"] == 1

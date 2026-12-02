@@ -44,7 +44,7 @@ Ollama's configured endpoint receives the selected evidence and candidate text.
    not every event in a single model context.
 3. Review the training examples, source counts, archive digest, and split sizes.
    Exact normalized owner requests are deduplicated across conversation mirrors;
-   conversation/task groups belong to one split. Histories without an authenticated
+   whole conversations belong to one split (at least 3 conversations are required). Histories without an authenticated
    owner request use your current query as the task and retain their original roles.
 4. Choose the evaluation budget and run GEPA. The minimum covers baseline
    validation and one complete proposal. A conservative proposal cap keeps full
@@ -60,6 +60,19 @@ on the same held-out tasks. If the original is retained, only its baseline is
 evaluated: `comparison_status` is `original_retained` and `candidate_test_score`
 is null. The UI also recognizes original retention in older receipts by exact
 artifact equality. A distinct candidate can legitimately tie the baseline.
+
+The `improved` verdict is a model-judge proxy score on held-out cases, not a
+measured real-world improvement. It is `true` only when both gates pass: the
+held-out set has at least `MIN_TEST_EXAMPLES` (3) examples, and the candidate's
+mean score beats the baseline by at least `MIN_IMPROVEMENT_MARGIN` (0.05 on the
+0–1 scale). Both constants live in `backend/app/optimization_engine.py`. With
+fewer held-out examples, or a positive gain below the margin, `improved` is
+`null` and `improved_reason` explains why (`insufficient_test_examples` or
+`gain_below_margin`); no candidate is called better. A candidate that does not
+beat the baseline is `false`. `test_examples` is returned beside the verdict and
+`adoptable` is `improved === true`. Because splits hold whole conversations, a
+selection of 6 tasks over 3 conversations leaves very few held-out tasks;
+choose more conversations to reach a verdict.
 
 Search receipts report proposal attempts, generated rewrites, accepted/rejected
 rewrites, skipped iterations and the proposal budget. These differ from the

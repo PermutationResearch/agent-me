@@ -238,3 +238,72 @@ def test_preparation_limits_are_enforced(tmp_path):
         prepare(index, example_limit=100)
     with pytest.raises(ValueError, match="query"):
         prepare(index, query=" ")
+
+
+def test_cases_from_one_conversation_never_straddle_splits(tmp_path, monkeypatch):
+    index = make_work_corpus(tmp_path, n=12)
+    with sqlite3.connect(index.path) as db:
+        for number in range(12):
+            conversation = f"conversation-{number}"
+            _document(db, conversation, 10, "user", "message", f"Second verification ask {number}.")
+            _document(
+                db, conversation, 11, "assistant", "message", f"verification follow-up {number}"
+            )
+        second = {
+            row[0]: f"doc_{row[1]}"
+            for row in db.execute(
+                "SELECT conversation_id,document_id FROM documents WHERE ordinal=11"
+            )
+        }
+    index = _index(index.path)
+    first_hits = index.search("verification", limit=12)
+    # CorpusIndex.search keeps one hit per conversation today; the splitter must stay
+    # correct if a retrieval change ever returns several tasks from one conversation.
+    hits = [
+        hit
+        for first in first_hits
+        for hit in (first, {**first, "evidence_id": second[first["conversation_id"]]})
+    ]
+    monkeypatch.setattr(index, "search", lambda query, limit=10: hits)
+    dataset = prepare(index, example_limit=24)
+    splits_by_conversation = {}
+    for name, cases in dataset["splits"].items():
+        for case in cases:
+            splits_by_conversation.setdefault(case["conversation_id"], set()).add(name)
+    per_conversation = Counter(case["conversation_id"] for case in all_cases(dataset))
+    assert max(per_conversation.values()) == 2, "fixture must yield two cases per conversation"
+    assert all(len(names) == 1 for names in splits_by_conversation.values())
+    assert dataset["conversation_count"] == len(splits_by_conversation)
+    assert all(dataset["splits"].values())
+
+
+def test_requires_three_conversations(tmp_path, monkeypatch):
+    index = make_work_corpus(tmp_path, n=2)
+    with sqlite3.connect(index.path) as db:
+        for conversation in ("conversation-0", "conversation-1"):
+            for turn in range(3):
+                base = 10 + 2 * turn
+                _document(
+                    db, conversation, base, "user", "message", f"Extra ask {conversation} {turn}"
+                )
+                _document(
+                    db,
+                    conversation,
+                    base + 1,
+                    "assistant",
+                    "message",
+                    f"verification extra {conversation} {turn}",
+                )
+        rows = db.execute(
+            "SELECT conversation_id,document_id FROM documents "
+            "WHERE role='assistant' AND ordinal>=11"
+        ).fetchall()
+    index = _index(index.path)
+    template = index.search("verification", limit=1)[0]
+    hits = [
+        {**template, "conversation_id": conversation, "evidence_id": f"doc_{document}"}
+        for conversation, document in rows
+    ]
+    monkeypatch.setattr(index, "search", lambda query, limit=10: hits)
+    with pytest.raises(ValueError, match="3 distinct conversations"):
+        prepare(index, example_limit=6)

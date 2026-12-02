@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import tempfile
+import traceback
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -59,10 +60,16 @@ def _read_json(path: Path, maximum: int) -> dict:
     return value
 
 
-def run_request(request_path: Path, output_path: Path) -> int:
-    summary = None
-    execution = None
-    remote_model = None
+INVALID_REQUEST = "Invalid optimization request; supply an export, seed, objective, and model."
+
+
+def _plan(request_path: Path, output_path: Path | None, protected: set) -> dict:
+    """Validate a request and prepare its dataset without contacting any model.
+
+    The one place that parses a request, so ``--preflight`` and a real run agree. A
+    missing or mistyped field is a request problem; anything raised after this stage is
+    not, and is reported as an unexpected failure with diagnostics.
+    """
     try:
         request = _read_json(request_path, 100_000)
         allowed = {
@@ -80,7 +87,8 @@ def run_request(request_path: Path, output_path: Path) -> int:
         if set(request) - allowed:
             raise ValueError("Unexpected optimization request fields.")
         pack_path = Path(request["pack_path"]).expanduser().resolve()
-        if output_path.resolve() in (request_path.resolve(), pack_path):
+        protected.add(pack_path)
+        if output_path is not None and output_path.resolve() in (request_path.resolve(), pack_path):
             raise ValueError("Output must be a separate file; inputs are never overwritten.")
         seed, objective = request["seed"], request["objective"]
         if not isinstance(seed, str) or not 2 <= len(seed.strip()) <= 30000:
@@ -118,15 +126,85 @@ def run_request(request_path: Path, output_path: Path) -> int:
                 "with its exact SHA-256."
             )
         dataset = prepare_pack_dataset(pack, request.get("example_limit", 18))
-        summary = {key: value for key, value in dataset.items() if key != "splits"}
-        from .optimization_engine import OllamaModel, execute, minimum_budget
+    except (KeyError, TypeError) as error:
+        raise ValueError(INVALID_REQUEST) from error
+    from .optimization_engine import minimum_budget
 
-        required = minimum_budget(dataset)
-        summary["minimum_metric_calls"] = required
-        if maximum < required:
-            raise ValueError(f"This selection requires at least {required} metric calls.")
-        if not availability()["available"]:
-            raise ValueError("Install the backend optimize extra to enable real GEPA optimization.")
+    summary = {key: value for key, value in dataset.items() if key != "splits"}
+    required = minimum_budget(dataset)
+    summary["minimum_metric_calls"] = required
+    if maximum < required:
+        raise ValueError(
+            f"This selection requires at least {required} metric calls; "
+            f"the request allows {maximum}."
+        )
+    if not availability()["available"]:
+        raise ValueError("Install the backend optimize extra to enable real GEPA optimization.")
+    return {
+        "request": request,
+        "dataset": dataset,
+        "summary": summary,
+        "seed": seed,
+        "objective": objective,
+        "maximum": maximum,
+        "provider": provider,
+        "model": model,
+        "url": url,
+    }
+
+
+def preflight(request_path: Path) -> dict:
+    """Validate everything a run would check before its first model call."""
+    plan = _plan(request_path, None, set())
+    return {
+        "ok": True,
+        "minimum_metric_calls": plan["summary"]["minimum_metric_calls"],
+        "max_metric_calls": plan["maximum"],
+        "total_examples": plan["summary"]["total_examples"],
+    }
+
+
+def write_diagnostics(output_path: Path, error: BaseException) -> str | None:
+    """Keep an unexpected failure's type and redacted traceback in a private file.
+
+    Returns the file name, relative to the result's directory. Raw traceback text is
+    never written: if the project's redactor cannot be loaded, only the type is kept.
+    """
+    text = f"exception_type: {type(error).__qualname__}\n"
+    try:
+        from .feedback.redact import Redactor
+
+        trace = "".join(traceback.format_exception(error))
+        text += Redactor().redact(trace)[0]
+    except Exception:
+        text += "traceback unavailable: redaction could not be applied\n"
+    target = output_path.with_suffix(".diagnostics.txt")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(target, 0o600)
+    except OSError:
+        return None
+    return target.name
+
+
+def run_request(request_path: Path, output_path: Path) -> int:
+    summary = None
+    execution = None
+    remote_model = None
+    diagnostics = None
+    protected = {request_path.resolve()}
+    try:
+        plan = _plan(request_path, output_path, protected)
+        summary, provider, model, url = (
+            plan["summary"],
+            plan["provider"],
+            plan["model"],
+            plan["url"],
+        )
+        from .optimization_engine import OllamaModel, execute
 
         if provider == "openrouter":
             from .openrouter_optimization import OpenRouterFreeModel, load_openrouter_key
@@ -139,7 +217,7 @@ def run_request(request_path: Path, output_path: Path) -> int:
                 "remote": True,
                 "model": model,
                 "destination": "https://openrouter.ai/api/v1",
-                "approved_sha256": request["expected_sha256"],
+                "approved_sha256": plan["request"]["expected_sha256"],
             }
         else:
             model_client = OllamaModel(url, model)
@@ -160,10 +238,10 @@ def run_request(request_path: Path, output_path: Path) -> int:
         # Third-party stdout can contain candidate text and corrupt stdio MCP.
         with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet):
             result = execute(
-                seed=seed,
-                objective=objective,
-                dataset=dataset,
-                max_metric_calls=maximum,
+                seed=plan["seed"],
+                objective=plan["objective"],
+                dataset=plan["dataset"],
+                max_metric_calls=plan["maximum"],
                 model=model_client,
                 on_progress=progress,
             )
@@ -184,30 +262,27 @@ def run_request(request_path: Path, output_path: Path) -> int:
         if remote_model:
             remote_model.close()
         return 0
-    except (KeyError, TypeError):
-        error = "Invalid optimization request; supply an export, seed, objective, and model."
     except (ValueError, RuntimeError) as exc:
         error = str(exc)
     except (OSError, ImportError):
         error = (
             "Could not read inputs or load the optimizer; check local paths and backend[optimize]."
         )
-    except Exception:
+    except Exception as exc:
         error = "Optimization stopped unexpectedly; no candidate was installed."
+        diagnostics = write_diagnostics(output_path, exc)
     # Do not overwrite an input even when validation fails before starting.
-    if output_path.resolve() == request_path.resolve():
+    if output_path.resolve() in protected:
         return 1
-    if "pack_path" in locals() and output_path.resolve() == pack_path:
-        return 1
-    write_status(
-        output_path,
-        {
-            "status": "failed",
-            "error": error,
-            "dataset_summary": summary,
-            "execution": {**(execution or {}), **(remote_model.report() if remote_model else {})},
-        },
-    )
+    failure = {
+        "status": "failed",
+        "error": error,
+        "dataset_summary": summary,
+        "execution": {**(execution or {}), **(remote_model.report() if remote_model else {})},
+    }
+    if diagnostics:
+        failure["diagnostics_path"] = diagnostics
+    write_status(output_path, failure)
     if remote_model:
         remote_model.close()
     return 1
@@ -216,12 +291,34 @@ def run_request(request_path: Path, output_path: Path) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument(
+        "--preflight",
+        action="store_true",
+        help="validate --request (budget, data, provider) and exit without any model call",
+    )
     parser.add_argument("--request", type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.check:
         print(json.dumps(availability()))
         return 0
+    if args.preflight:
+        if args.request is None:
+            parser.error("--request is required")
+        try:
+            print(json.dumps(preflight(args.request)))
+            return 0
+        except (ValueError, RuntimeError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}))
+        except (OSError, ImportError):
+            print(
+                json.dumps({"ok": False, "error": "Could not read inputs or load the optimizer."})
+            )
+        except Exception:
+            print(
+                json.dumps({"ok": False, "error": "Optimization preflight stopped unexpectedly."})
+            )
+        return 1
     if args.request is None or args.output is None:
         parser.error("--request and --output are required")
     return run_request(args.request, args.output)

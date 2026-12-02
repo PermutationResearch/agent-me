@@ -23,7 +23,7 @@ type Run = {
     comparison_status?: "original_retained" | "distinct_candidate_tested";
     search_summary?: { proposal_budget: number; proposal_attempts: number; proposals_generated: number; accepted: number; rejected: number; skipped: number; retained_candidates: number };
     evaluation_summary?: { train_examples: number; validation_examples: number; test_examples: number; model_calls: number; actual_search_evaluations: number };
-    validation_score: number; improved: boolean; recommendation: string;
+    validation_score: number; improved: boolean | null; recommendation: string;
     model_calls: number; metric_calls: number;
   };
 };
