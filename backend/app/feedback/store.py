@@ -1406,6 +1406,36 @@ class FeedbackLog:
                 )
         return rows
 
+    def versions(self) -> list[dict]:
+        """Each prompt version with its instruction files and how many sessions used it."""
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT p.prompt_version, p.harness_version, p.created_at, p.texts_json, "
+                "COUNT(s.session_id) AS sessions FROM prompt_versions p "
+                "LEFT JOIN sessions s ON s.prompt_version=p.prompt_version "
+                "GROUP BY p.prompt_version ORDER BY p.created_at"
+            ).fetchall()
+        return [
+            {
+                "prompt_version": row["prompt_version"],
+                "harness_version": row["harness_version"],
+                # When agent-me first stored this version: the import date for imported sessions.
+                "first_recorded": row["created_at"],
+                "sessions": row["sessions"],
+                "files": re.findall(r"(?m)^# (\S+\.md)$", json.loads(row["texts_json"])["prompt"]),
+            }
+            for row in rows
+        ]
+
+    def version_text(self, prompt_version: str) -> str:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT texts_json FROM prompt_versions WHERE prompt_version=?", (prompt_version,)
+            ).fetchone()
+        if row is None:
+            raise ValueError("Prompt version not found")
+        return json.loads(row["texts_json"])["prompt"]
+
     def improvements(self) -> list[dict]:
         with self._connect() as db:
             return [
@@ -1686,14 +1716,16 @@ class FeedbackLog:
         with self._connect() as db:
             if db.execute("SELECT 1 FROM sessions WHERE session_id=?", (session_id,)).fetchone():
                 return {"ingested": False, "session_id": session_id, "reason": "already imported"}
-        # The system prompt is not in the file; the Claude Code version is the closest
-        # stand-in, so metrics compare sessions run under different Claude Code versions.
+        # The prompt version is the instruction files Claude Code loaded (CLAUDE.md, AGENTS.md),
+        # redacted, so metrics compare your instruction edits. Without them, it falls back to
+        # the Claude Code version.
         harness = f"claude-code {info.version}"
+        text = self.redactor.redact(info.instructions)[0] if info.instructions else harness
         self.start_session(
             kind="trace",
             session_id=session_id,
             model=info.model,
-            text=harness,
+            text=text,
             harness_version=harness,
         )
         calls = errors = frustrations = 0

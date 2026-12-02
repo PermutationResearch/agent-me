@@ -28,6 +28,8 @@ HARNESS = re.compile(
 EXIT_CODE = re.compile(r"\AExit code (-?\d+)[ \t]*(?:\n|\Z)")
 MAX_STREAM = 2_000_000
 MAX_COMMAND = 100_000
+INSTRUCTION_HEADER = re.compile(r"^Contents of (/\S+?\.md) \([^)\n]*\):[ \t]*$", re.M)
+INSTRUCTION_FILES = {"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md"}
 DIGEST_LETTERS = str.maketrans("0123456789abcdef", "ghijklmnopqrstuv")
 
 
@@ -53,6 +55,8 @@ class SessionInfo:
     session_id: str
     version: str
     model: str | None
+    # CLAUDE.md / AGENTS.md text Claude Code loaded, as "# path" sections; None if not found.
+    instructions: str | None = None
 
 
 def _text(content) -> str:
@@ -104,8 +108,36 @@ def _rows(path: Path) -> Iterator[dict]:
                 yield row
 
 
+def _strings(value) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+
+
+def instructions(text: str) -> str | None:
+    """The instruction files in Claude Code's "Contents of <path> (...):" block.
+
+    Only CLAUDE.md, CLAUDE.local.md and AGENTS.md count: auto-memory changes every session
+    and would make every session its own version.
+    """
+    headers = list(INSTRUCTION_HEADER.finditer(text))
+    sections = []
+    for index, header in enumerate(headers):
+        end = headers[index + 1].start() if index + 1 < len(headers) else len(text)
+        body = text[header.end() : end].split("</system-reminder>", 1)[0].strip()
+        path = header.group(1)
+        if path.rsplit("/", 1)[-1] in INSTRUCTION_FILES:
+            sections.append(f"# {path}\n{body}")
+    return "\n\n".join(sorted(sections)) or None
+
+
 def session_info(path: Path) -> SessionInfo:
-    session_id, version, model = None, None, None
+    session_id, version, model, loaded = None, None, None, None
     for row in _rows(path):
         session_id = session_id or (
             row.get("sessionId") if isinstance(row.get("sessionId"), str) else None
@@ -114,9 +146,20 @@ def session_info(path: Path) -> SessionInfo:
         message = row.get("message") if isinstance(row.get("message"), dict) else {}
         if row.get("type") == "assistant" and isinstance(message.get("model"), str):
             model = model or message["model"]
-        if session_id and version and model:
+        if loaded is None:
+            loaded = next(
+                (
+                    found
+                    for text in _strings(row)
+                    if "Contents of " in text
+                    for found in [instructions(text)]
+                    if found
+                ),
+                None,
+            )
+        if session_id and version and model and loaded:
             break
-    return SessionInfo(session_id or path.stem, version or "unknown", model)
+    return SessionInfo(session_id or path.stem, version or "unknown", model, loaded)
 
 
 def read_session(path: Path) -> Iterator[UserLine | ToolCall]:

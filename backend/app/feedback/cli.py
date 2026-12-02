@@ -50,6 +50,8 @@ def add_feedback_parser(commands) -> None:
     diagnose.add_argument("--event")
     diagnose.add_argument("--diagnosis-file", type=Path)
     sub.add_parser("metrics")
+    versions = sub.add_parser("versions")
+    versions.add_argument("--show", metavar="PROMPT_VERSION")
     sub.add_parser("events")
     calls = sub.add_parser("calls")
     calls.add_argument("--limit", type=int, default=50)
@@ -219,6 +221,8 @@ def dispatch(args):
         if args.file.is_symlink():
             raise ValueError("Trace pack must not be a symbolic link")
         return log.ingest_trace(json.loads(args.file.read_text(encoding="utf-8")))
+    if command == "versions":
+        return {"prompt": log.version_text(args.show)} if args.show else log.versions()
     if command == "ingest-claude":
         return [log.ingest_claude(path) for path in claude_session_files(args.paths)]
     raise ValueError("Unknown feedback command")

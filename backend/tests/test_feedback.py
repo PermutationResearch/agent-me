@@ -688,6 +688,78 @@ def test_claude_session_different_inputs_to_one_tool_are_not_a_retry_loop(tmp_pa
     assert recorder.events() == []
 
 
+def claude_session_with_instructions(path, session_id, claude_md, memory_md):
+    reminder = (
+        "<system-reminder>\n"
+        "Contents of /home/me/repo/CLAUDE.md (project instructions, checked into the codebase):"
+        "\n\n"
+        f"{claude_md}\n\n"
+        "Contents of /home/me/.claude/projects/repo/memory/MEMORY.md (user's auto-memory):\n\n"
+        f"{memory_md}\n"
+        "</system-reminder>"
+    )
+    rows = [
+        {
+            "type": "attachment",
+            "sessionId": session_id,
+            "version": "2.1.0",
+            "rendered": [{"content": reminder}],
+        },
+        {
+            "type": "assistant",
+            "sessionId": session_id,
+            "version": "2.1.0",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "t",
+                        "name": "Bash",
+                        "input": {"command": "make test"},
+                    }
+                ]
+            },
+        },
+        {
+            "type": "user",
+            "sessionId": session_id,
+            "version": "2.1.0",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "t", "content": "ok"}]},
+        },
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return path
+
+
+def test_claude_sessions_are_versioned_by_their_instruction_files(tmp_path):
+    planted = secret("sk-", 24)
+    first = f"Run make test before committing. Token {planted}"
+    second = "Run make test and make lint before committing."
+    recorder = log(tmp_path / "data")
+    for name, claude_md, memory_md in (
+        ("a", first, "remembered one"),
+        ("b", second, "remembered two"),
+        ("c", first, "remembered three"),
+    ):
+        recorder.ingest_claude(
+            claude_session_with_instructions(tmp_path / f"{name}.jsonl", name, claude_md, memory_md)
+        )
+    rows = {row["prompt_version"]: row for row in recorder.metrics()}
+    assert sorted(row["calls"] for row in rows.values()) == [1, 2], rows
+    versions = {row["prompt_version"]: row for row in recorder.versions()}
+    assert set(versions) == set(rows), versions
+    assert sorted(row["sessions"] for row in versions.values()) == [1, 2], versions
+    for row in versions.values():
+        # The home directory is redacted to $HOME, as everywhere else in the log.
+        assert row["files"] == ["$HOME/repo/CLAUDE.md"], row
+        assert row["harness_version"] == "claude-code 2.1.0", row
+    shown = recorder.version_text(next(v for v, r in versions.items() if r["sessions"] == 2))
+    assert "Run make test before committing." in shown and planted not in shown, shown
+    assert (
+        planted.encode() not in (tmp_path / "data" / "feedback" / "feedback.sqlite3").read_bytes()
+    )
+
+
 def test_agency_execution_is_recorded_without_note_text_and_purge_deletes_it(tmp_path):
     database = Store(str(tmp_path))
     service = Agency(database)
