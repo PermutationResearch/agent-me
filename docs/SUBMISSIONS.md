@@ -4,7 +4,7 @@ For the hosted service, production reviewer access, and public upload limits, se
 [Public launch](PUBLIC_LAUNCH.md). The local runtime below remains available for
 private use and has a separate buyer key.
 
-Agent-Me now supports selected trace intake, private contributor receipts, buyer review, and priced proposals. A contributor must explicitly confirm the send. The original pack remains a sealed `agent-me.trace-pack.v1` draft; its submission and proposal lifecycle lives separately in the intake database.
+Agent-Me now supports selected trace intake, private contributor receipts, buyer review, and priced proposals. A contributor must explicitly confirm the send. The original pack remains a sealed trace pack draft (exports are `agent-me.trace-pack.v2`; v1 and v2 are both accepted, see [Traces](TRACES.md)); its submission and proposal lifecycle lives separately in the intake database.
 
 ## Use the flow
 

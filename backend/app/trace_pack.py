@@ -23,6 +23,22 @@ ROLES = {
 }
 HASH = re.compile(r"[a-f0-9]{64}\Z")
 MAX_EVENTS = 50_000
+SCHEMAS = {"agent-me.trace-pack.v1", "agent-me.trace-pack.v2"}
+EVENT_FIELDS = {
+    "id",
+    "source",
+    "conversation_id",
+    "kind",
+    "role",
+    "timestamp",
+    "tool_name",
+    "content",
+    "origin",
+    "content_sha256",
+    "edited",
+    "trust",
+    "instruction_authority",
+}
 
 
 class InvalidPack(ValueError):
@@ -91,7 +107,8 @@ def _validate(value: Any, maximum: int, *, allow_personal: bool = False) -> dict
             "integrity",
         },
     )
-    require(pack["schema"] == "agent-me.trace-pack.v1", "Unsupported trace pack version.")
+    require(pack["schema"] in SCHEMAS, "Unsupported trace pack version.")
+    v2 = pack["schema"] == "agent-me.trace-pack.v2"
     require(text(pack["id"], 100) and text(pack["created_at"], 100))
     require(
         pack["intent"] == "sale_offer" or (allow_personal and pack["intent"] == "personal_export"),
@@ -132,30 +149,14 @@ def _validate(value: Any, maximum: int, *, allow_personal: bool = False) -> dict
     ids, conversations = set(), set()
     observed_files, sources = Counter(), Counter()
     for value in events:
-        event = obj(
-            value,
-            {
-                "id",
-                "source",
-                "conversation_id",
-                "kind",
-                "role",
-                "timestamp",
-                "tool_name",
-                "content",
-                "origin",
-                "content_sha256",
-                "edited",
-                "trust",
-                "instruction_authority",
-            },
-        )
+        event = obj(value, EVENT_FIELDS | {"call_id"} if v2 else EVENT_FIELDS)
         require(all(text(event[field]) for field in ("id", "source", "conversation_id", "kind")))
         require(event["id"] not in ids)
         ids.add(event["id"])
         require(type(event["role"]) is str and event["role"] in ROLES)
         require(event["timestamp"] is None or text(event["timestamp"]))
         require(event["tool_name"] is None or text(event["tool_name"]))
+        require(not v2 or event["call_id"] is None or text(event["call_id"]))
         require(text(event["content"], 2_000_000))
         require(
             type(event["edited"]) is bool

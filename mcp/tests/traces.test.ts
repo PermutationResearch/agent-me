@@ -123,8 +123,8 @@ test("malformed, oversized and invalid input batches never leave partial extract
   const f = await fixture();
   try {
     const malformed = join(f.root, "malformed.jsonl");
-    await writeFile(malformed, '{"type":"user","message":{"content":"valid"}}\n{invalid secret-text');
-    await assert.rejects(() => extractTraces(f.store, [f.source, malformed]), /valid JSON/);
+    await writeFile(malformed, '{"type":"user","message":{"content":"valid"}}\n{invalid secret-text\n{"type":"user","message":{"content":"after"}}');
+    await assert.rejects(() => extractTraces(f.store, [f.source, malformed]), /malformed\.jsonl, line 2: not valid JSON/);
     const large = join(f.root, "large.jsonl");
     await writeFile(large, ""); await truncate(large, 25 * 1024 * 1024 + 1);
     await assert.rejects(() => extractTraces(f.store, [large]), /25 MiB/);

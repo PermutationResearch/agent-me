@@ -218,3 +218,19 @@ it("opens a selected-only submission preview after review without sending data",
   fireEvent.click(screen.getByLabelText("Select record 2"));
   expect(screen.queryByRole("region", { name: "Selected activity submission preview" })).not.toBeInTheDocument();
 });
+
+it("selects every record matching the current filters, not only the current page", async () => {
+  const many = { ...example, events: Array.from({ length: 30 }, (_, i) => ({ ...example.events[0], id: `m${i}`, source: i < 28 ? "claude-code" : "codex", origin: { fileId: a, line: i + 1, item: 0 } })) };
+  importFiles.mockResolvedValue(many);
+  render(<TraceStudio />);
+  fireEvent.change(screen.getByLabelText("Open activity files"), { target: { files: [new File(["x"], "x.jsonl")] } });
+  await screen.findByText("0 selected of 30 records");
+  fireEvent.change(screen.getByLabelText("Source"), { target: { value: "claude-code" } });
+  fireEvent.click(screen.getByRole("button", { name: "Select all 28 matching" }));
+  expect(screen.getByText("28 selected of 30 records")).toBeInTheDocument();
+});
+
+it("tells people where hidden history folders are", async () => {
+  render(<TraceStudio />);
+  expect(screen.getByText(/hidden folders/)).toHaveTextContent(/Cmd\+Shift\+\./);
+});
