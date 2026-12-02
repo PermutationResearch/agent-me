@@ -50,7 +50,12 @@ def summarize(calls: list[dict], events: list[dict]) -> list[dict]:
         version_calls = [row for row in calls if row["prompt_version"] == version]
         version_events = [row for row in events if row["prompt_version"] == version]
         total = len(version_calls)
-        streaks = {row["streak_id"] for row in version_calls if row["streak_id"] is not None}
+        # Streak ids restart in every session, so a streak is identified by both.
+        streaks = {
+            (row.get("session_id"), row["streak_id"])
+            for row in version_calls
+            if row["streak_id"] is not None
+        }
         streak_calls = [row for row in version_calls if row["streak_id"] is not None]
         errors = sum(1 for row in version_calls if row["is_error"])
         hard = sum(

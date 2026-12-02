@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import sqlite3
+from collections import deque
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,6 +31,10 @@ from .replay import gate, replay_report, validate_tasks
 EXIT_LINE = re.compile(r"(?m)^exit_code:\s*(-?\d+)\s*$")
 COMMAND_LINE = re.compile(r"(?m)^command:\s*(.+)\s*$")
 STREAMS = re.compile(r"--- stdout ---\n(.*)\n--- stderr ---\n(.*)\Z", re.S)
+# Claude Code tool results, as agent-me's importer writes them: an error is prefixed with
+# "[tool error] ", and a failed shell command starts with "Exit code N".
+CLAUDE_ERROR = "[tool error] "
+CLAUDE_EXIT = re.compile(r"\AExit code (-?\d+)[ \t]*(?:\n|\Z)")
 METRIC_KINDS = {"chat", "agency", "trace"}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS prompt_versions (
@@ -218,6 +223,44 @@ def _new_id(prefix: str) -> str:
 
 def _json_set(value: str) -> set:
     return set(json.loads(value or "[]"))
+
+
+def called_command(content: str) -> str | None:
+    """The shell command in a tool call's JSON input, if it has one."""
+    try:
+        value = json.loads(content)
+    except ValueError:
+        return None
+    if not isinstance(value, dict):
+        return None
+    command = value.get("command", value.get("cmd"))
+    if isinstance(command, list) and all(isinstance(part, str) for part in command):
+        command = " ".join(command)
+    if not isinstance(command, str):
+        return None
+    return command.strip() or None
+
+
+def read_tool_result(content: str, *, claude: bool) -> tuple:
+    """Return (command, exit_code, outcome, stdout, stderr) for one imported tool result."""
+    exit_match = EXIT_LINE.search(content)
+    if exit_match:
+        command_match = COMMAND_LINE.search(content)
+        streams = STREAMS.search(content)
+        stdout, stderr = (streams.group(1), streams.group(2)) if streams else (content, "")
+        exit_code = int(exit_match.group(1))
+        command = command_match.group(1).strip() if command_match else None
+        return command, exit_code, "ok" if exit_code == 0 else "nonzero", stdout, stderr
+    if not claude:
+        return None, None, "trace", content, ""
+    # Claude Code marks every failed tool result, so an unmarked result succeeded.
+    if not content.startswith(CLAUDE_ERROR):
+        return None, 0, "ok", content, ""
+    body = content[len(CLAUDE_ERROR) :]
+    claude_exit = CLAUDE_EXIT.match(body)
+    if claude_exit:
+        return None, int(claude_exit.group(1)), "nonzero", "", body[claude_exit.end() :]
+    return None, None, "nonzero", "", body
 
 
 class FeedbackLog:
@@ -1196,8 +1239,8 @@ class FeedbackLog:
             calls = [
                 dict(row)
                 for row in db.execute(
-                    "SELECT s.prompt_version, s.harness_version, t.is_error, t.outcome, "
-                    "t.exit_code, t.streak_id "
+                    "SELECT s.prompt_version, s.harness_version, t.session_id, t.is_error, "
+                    "t.outcome, t.exit_code, t.streak_id "
                     "FROM tool_calls t JOIN sessions s ON s.session_id=t.session_id "
                     "WHERE s.kind IN ('chat','agency','trace') AND t.outcome NOT IN "
                     "('denied','trace')"
@@ -1520,31 +1563,28 @@ class FeedbackLog:
         )
         calls = 0
         frustrations = 0
+        # A tool call and its result arrive as two events; the call names the tool and holds
+        # the command, the result holds the outcome. Parallel calls arrive before their
+        # results, in the same order, so pair them first-in, first-out and record one call.
+        pending: deque[tuple[str, str | None]] = deque()
         for event in pack["events"]:
             content = event["content"]
             if event["role"] in {"user", "human"}:
                 noted = self.note(content, session_id)
                 frustrations += int(noted["interview_required"])
+            elif event["kind"] == "tool_call":
+                pending.append((event.get("tool_name") or "tool", called_command(content)))
             elif event["role"] == "tool" or event.get("tool_name"):
-                exit_match = EXIT_LINE.search(content)
-                command_match = COMMAND_LINE.search(content)
-                streams = STREAMS.search(content)
-                stdout, stderr = (streams.group(1), streams.group(2)) if streams else (content, "")
-                if exit_match:
-                    exit_code = int(exit_match.group(1))
-                    outcome = "ok" if exit_code == 0 else "nonzero"
-                else:
-                    exit_code = None
-                    outcome = "trace"
-                command = (
-                    (command_match.group(1).strip() if command_match else None)
-                    or event.get("tool_name")
-                    or "tool"
+                tool, called = (
+                    pending.popleft() if pending else (event.get("tool_name") or "tool", None)
+                )
+                command, exit_code, outcome, stdout, stderr = read_tool_result(
+                    content, claude=event["source"] == "claude-code"
                 )
                 self.record_call(
                     session_id,
-                    tool=event.get("tool_name") or "tool",
-                    command=command,
+                    tool=tool,
+                    command=command or called or tool,
                     exit_code=exit_code,
                     stdout=stdout,
                     stderr=stderr,
@@ -1555,6 +1595,53 @@ class FeedbackLog:
             "ingested": True,
             "session_id": session_id,
             "calls": calls,
+            "frustration_lines": frustrations,
+        }
+
+    def ingest_claude(self, path: Path) -> dict:
+        """Import one finished Claude Code session file. A session already imported is skipped."""
+        from .claude import ToolCall, read_session, session_info
+
+        info = session_info(path)
+        session_id = "cc_" + hashlib.sha256(info.session_id.encode()).hexdigest()[:16]
+        with self._connect() as db:
+            if db.execute("SELECT 1 FROM sessions WHERE session_id=?", (session_id,)).fetchone():
+                return {"ingested": False, "session_id": session_id, "reason": "already imported"}
+        # The system prompt is not in the file; the Claude Code version is the closest
+        # stand-in, so metrics compare sessions run under different Claude Code versions.
+        harness = f"claude-code {info.version}"
+        self.start_session(
+            kind="trace",
+            session_id=session_id,
+            model=info.model,
+            text=harness,
+            harness_version=harness,
+        )
+        calls = errors = frustrations = 0
+        for item in read_session(path):
+            if isinstance(item, ToolCall):
+                recorded = self.record_call(
+                    session_id,
+                    tool=item.tool,
+                    command=item.command,
+                    exit_code=item.exit_code,
+                    stdout=item.stdout,
+                    stderr=item.stderr,
+                    duration_ms=item.duration_ms,
+                    outcome=item.outcome,
+                    tool_use_id=item.tool_use_id,
+                )
+                calls += 1
+                errors += int(recorded["is_error"])
+            else:
+                frustrations += int(self.note(item.text, session_id)["interview_required"])
+        self.end_session(session_id)
+        return {
+            "ingested": True,
+            "session_id": session_id,
+            "file": path.name,
+            "calls": calls,
+            "errors": errors,
             "frustration_lines": frustrations,
         }
 

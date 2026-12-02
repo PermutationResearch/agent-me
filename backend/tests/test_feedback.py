@@ -170,6 +170,16 @@ def test_metric_rates_stay_in_range_and_frustration_may_exceed_calls():
     assert frustrated["frustration_rate"]["low"] is None
 
 
+def test_failure_streaks_from_different_sessions_are_counted_separately(tmp_path):
+    recorder = log(tmp_path)
+    for _ in range(2):
+        session = recorder.start_session()["session_id"]
+        recorder.record_call(session, tool="bash", command="make test", exit_code=2)
+    [row] = recorder.metrics()
+    assert row["streak_rate"]["count"] == 2, row
+    assert row["mean_streak_len"] == 1.0, row
+
+
 def test_write_time_redaction_permissions_backstop_and_interview_export(tmp_path):
     recorder = log(tmp_path)
     session = recorder.start_session()["session_id"]
@@ -419,6 +429,55 @@ def test_trace_ingest_redacts_and_is_idempotent(tmp_path):
     assert imported["ingested"] is True and imported["calls"] == 1
     assert planted.encode() not in (tmp_path / "feedback" / "feedback.sqlite3").read_bytes()
     assert recorder.ingest_trace(fixture)["ingested"] is False
+
+
+def test_claude_code_trace_counts_each_command_once_with_its_exit_code(tmp_path):
+    # Built by agent-me's own importer and pack builder from a fictional Claude Code session:
+    # two `cargo build` runs that exit 127, one `ls` that succeeds, then a complaint.
+    pack = json.loads(Path(__file__).with_name("trace_pack_claude_fixture.json").read_text())
+    recorder = log(tmp_path)
+    imported = recorder.ingest_trace(pack)
+    assert imported["calls"] == 3, imported
+    assert imported["frustration_lines"] == 1, imported
+    [row] = recorder.metrics()
+    assert row["calls"] == 3, row
+    assert row["error_rate"]["count"] == 2, row
+    [event] = recorder.events()
+    assert event["command_head"] == "cargo build", event
+    assert event["exit_code"] == 127, event
+    assert event["diagnosis"]["category"] == "command_not_found", event
+
+
+def test_claude_session_pairs_parallel_results_by_id_and_skips_injected_text(tmp_path):
+    # Fictional session: `cargo build` and a Read run in parallel and their results come back
+    # in reverse order; injected and subagent text must not count as the person speaking.
+    session = Path(__file__).with_name("claude_session_fixture.jsonl")
+    recorder = log(tmp_path)
+    imported = recorder.ingest_claude(session)
+    assert (imported["calls"], imported["errors"]) == (2, 1), imported
+    assert imported["frustration_lines"] == 1, imported
+    assert recorder.ingest_claude(session)["ingested"] is False
+    [event] = recorder.events()
+    assert (event["command_head"], event["exit_code"]) == ("cargo build", 127), event
+    assert event["stderr_tail"] == "cargo: command not found", event
+    [row] = recorder.metrics()
+    assert row["harness_version"] == "claude-code 2.1.0", row
+    assert row["streak_rate"]["count"] == 1, row
+
+
+def test_claude_session_different_inputs_to_one_tool_are_not_a_retry_loop(tmp_path):
+    rows = []
+    for index, query in enumerate(("invoices", "contracts", "receipts")):
+        use_id = f"s{index}"
+        call = {"type": "tool_use", "id": use_id, "name": "search", "input": {"query": query}}
+        result = {"type": "tool_result", "tool_use_id": use_id, "content": "No results."}
+        rows.append({"type": "assistant", "message": {"content": [call]}})
+        rows.append({"type": "user", "message": {"content": [result]}})
+    session = tmp_path / "searches.jsonl"
+    session.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    recorder = log(tmp_path / "data")
+    assert recorder.ingest_claude(session)["calls"] == 3
+    assert recorder.events() == []
 
 
 def test_agency_execution_is_recorded_without_note_text_and_purge_deletes_it(tmp_path):

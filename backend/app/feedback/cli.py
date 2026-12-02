@@ -86,6 +86,8 @@ def add_feedback_parser(commands) -> None:
     collect.add_argument("--as-of")
     ingest = sub.add_parser("ingest-trace")
     ingest.add_argument("file", type=Path)
+    claude = sub.add_parser("ingest-claude")
+    claude.add_argument("paths", type=Path, nargs="+")
 
 
 def _interview_flags(parser) -> None:
@@ -217,4 +219,27 @@ def dispatch(args):
         if args.file.is_symlink():
             raise ValueError("Trace pack must not be a symbolic link")
         return log.ingest_trace(json.loads(args.file.read_text(encoding="utf-8")))
+    if command == "ingest-claude":
+        return [log.ingest_claude(path) for path in claude_session_files(args.paths)]
     raise ValueError("Unknown feedback command")
+
+
+def claude_session_files(paths: list[Path]) -> list[Path]:
+    """Expand each path: a .jsonl file as is, a directory to the .jsonl files directly in it."""
+    files = []
+    for path in paths:
+        if path.is_symlink():
+            raise ValueError(f"Session path must not be a symbolic link: {path}")
+        if path.is_dir():
+            files.extend(
+                sorted(
+                    child
+                    for child in path.glob("*.jsonl")
+                    if child.is_file() and not child.is_symlink()
+                )
+            )
+        elif path.is_file() and path.suffix == ".jsonl":
+            files.append(path)
+        else:
+            raise ValueError(f"Not a Claude Code session file or folder: {path}")
+    return files

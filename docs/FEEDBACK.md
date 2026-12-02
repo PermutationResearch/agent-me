@@ -92,7 +92,23 @@ Passing `--improvement` after you have approved a proposal stores the replay sum
 
 `owner purge` deletes the feedback directory as well as the memory database.
 
-`feedback ingest-trace PACK.json` reads a portable trace pack, redacts it again, and records tool rows. A second import of the same pack is a no-op. Tool text that contains `exit_code:` and `command:` is stored as a real execution; other tool text is kept as an unstructured trace and is left out of the failure rate.
+## Importing past sessions
+
+`feedback ingest-claude PATH...` reads Claude Code session files directly. A path is a `.jsonl` file or a folder; a folder means the `.jsonl` files directly inside it, for example one project folder under `~/.claude/projects/`. Nothing leaves the machine, and the rows are redacted as they are written, like live recording.
+
+```bash
+PYTHONPATH=backend .venv/bin/python -m app.agent_cli --data-dir private feedback ingest-claude \
+  ~/.claude/projects/-Users-me-my-project
+```
+
+- Each tool result is matched to its call by `tool_use_id`, so parallel calls keep their own command and outcome.
+- A failed shell command keeps its exit code (`Exit code 127`) and Claude Code's separate stdout and stderr. Any other result Claude Code marks as an error counts as a failure with no exit code; an unmarked result counts as a success. An interrupted call counts as `interrupted`.
+- A shell call's command is its command line. Any other tool is recorded as its name plus a digest of its input, so different inputs are different calls and file contents or message bodies are not copied into the log.
+- Lines the person typed go through the same frustration check as `feedback note`. Text Claude Code or a harness injects (`<system-reminder>`, `isMeta`, compaction summaries) and subagent prompts are skipped. An imported complaint still needs `feedback interview` to become a training pair.
+- The system prompt is not in the file. Sessions are versioned as `claude-code <version>`, so the metric compares Claude Code versions, not your own prompt edits.
+- A session is imported once. Import finished sessions: calls added to a file after its import are not read.
+
+`feedback ingest-trace PACK.json` reads a portable trace pack, redacts it again, and records tool rows. A second import of the same pack is a no-op. Tool text that contains `exit_code:` and `command:` is stored as a real execution. A Claude Code pack is read the same way as above, except that a pack has no `tool_use_id`: calls and results are paired in order, which misattributes results of parallel calls (in one test on real sessions, 620 of 731 pairs were right). Prefer `ingest-claude` for Claude Code. Tool text from other sources is kept as an unstructured trace and is left out of the failure rate.
 
 ## Checks
 
