@@ -21,7 +21,7 @@ from uuid import uuid4
 from .analyze import proposals, recurring_groups
 from .detect import StreakState, frustration, matches_frustration, struggle_kind, update_streak
 from .diagnose import OfflineAnalyzer, valid_diagnosis
-from .export import preference_pairs, repair_pairs, to_csv, to_jsonl
+from .export import corrections, preference_pairs, repair_pairs, to_csv, to_jsonl
 from .fingerprint import command_head, error_class, fingerprint_id, normalize
 from .harness import AGENCY_HARNESS, DEFAULT_HARNESS, prompt_version
 from .metrics import summarize
@@ -300,10 +300,12 @@ class FeedbackLog:
         self.retry_n = retry_n
         self.noprogress_n = noprogress_n
         self.undo_n = undo_n
+        # While an agent session file is imported, rows carry the time the file recorded.
+        self._event_time: datetime | None = None
         self._migrate()
 
     def _now(self) -> str:
-        moment = self.clock()
+        moment = self._event_time or self.clock()
         if moment.tzinfo is None:
             raise ValueError("Feedback timestamps must be timezone-aware")
         return moment.astimezone(UTC).isoformat()
@@ -311,11 +313,17 @@ class FeedbackLog:
     def _migrate(self) -> None:
         with self._connect() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version > 1:
+            if version > 2:
                 raise ValueError("Feedback database schema is newer than this application")
             if version < 1:
                 db.executescript(SCHEMA)
                 db.execute("PRAGMA user_version=1")
+                version = 1
+            if version < 2:
+                # Imported sessions keep the session's own start time; retention counts from
+                # the import instead.
+                db.execute("ALTER TABLE sessions ADD COLUMN imported_at TEXT")
+                db.execute("PRAGMA user_version=2")
         self._chmod_db()
 
     @contextmanager
@@ -363,7 +371,9 @@ class FeedbackLog:
     def _touch_version(self, db, text: str, harness_version: str) -> str:
         version = prompt_version(text)
         db.execute(
-            "INSERT INTO prompt_versions VALUES (?,?,?,?) ON CONFLICT(prompt_version) DO NOTHING",
+            "INSERT INTO prompt_versions VALUES (?,?,?,?) ON CONFLICT(prompt_version) DO UPDATE "
+            "SET created_at=excluded.created_at "
+            "WHERE excluded.created_at < prompt_versions.created_at",
             (
                 version,
                 self._now(),
@@ -381,6 +391,7 @@ class FeedbackLog:
         model: str | None = None,
         kind: str = "chat",
         session_id: str | None = None,
+        imported_at: str | None = None,
     ) -> dict:
         body = text if text is not None else DEFAULT_HARNESS
         version_name = harness_version or "agent-me"
@@ -395,9 +406,17 @@ class FeedbackLog:
             relative = f"sessions/{session_id}.jsonl"
             db.execute(
                 "INSERT INTO sessions (session_id, kind, started_at, harness_version, "
-                "prompt_version, "
-                "model, transcript_path) VALUES (?,?,?,?,?,?,?)",
-                (session_id, kind, self._now(), version_name, version, model, relative),
+                "prompt_version, model, transcript_path, imported_at) VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    session_id,
+                    kind,
+                    self._now(),
+                    version_name,
+                    version,
+                    model,
+                    relative,
+                    imported_at,
+                ),
             )
             session = db.execute(
                 "SELECT * FROM sessions WHERE session_id=?", (session_id,)
@@ -1618,12 +1637,15 @@ class FeedbackLog:
     def write_export(self, fmt: str, path: str | None = None, *, since: str | None = None) -> dict:
         events = self.export_events(since=since)
         counts = {"events": len(events)}
-        if fmt == "repairs":
-            pairs = repair_pairs(self._ordered_calls(since=since), self.redactor)
+        if fmt in {"repairs", "corrections"}:
+            if fmt == "repairs":
+                pairs = repair_pairs(self._ordered_calls(since=since), self.redactor)
+            else:
+                pairs = corrections(self._correction_rows(since=since), self.redactor)
             body = "".join(
                 json.dumps(pair, ensure_ascii=False, sort_keys=True) + "\n" for pair in pairs
             )
-            name = "repairs.jsonl"
+            name = f"{fmt}.jsonl"
             counts = {"pairs": len(pairs)}
         elif fmt == "csv":
             body = to_csv(events, self.redactor)
@@ -1635,7 +1657,7 @@ class FeedbackLog:
             body = to_jsonl(events, self.redactor)
             name = "feedback.jsonl"
         else:
-            raise ValueError("Export format must be jsonl, csv, pairs, or repairs")
+            raise ValueError("Export format must be jsonl, csv, pairs, repairs, or corrections")
         target = Path(path) if path else self.root / name
         if target.is_symlink():
             raise ValueError("Export path must not be a symbolic link")
@@ -1648,6 +1670,49 @@ class FeedbackLog:
             os.close(descriptor)
         target.chmod(0o600)
         return {"format": fmt, "path": str(target), **counts}
+
+    def _correction_rows(self, *, since: str | None = None) -> list[dict]:
+        rows = []
+        with self._connect() as db:
+            complaints = db.execute(
+                "SELECT e.feedback_id, e.session_id, e.turn_start, e.frustration_quote, "
+                "s.prompt_version, s.turn_index AS last_turn, i.desired_outcome "
+                "FROM events e JOIN sessions s ON s.session_id=e.session_id "
+                "LEFT JOIN interviews i ON i.feedback_id=e.feedback_id "
+                "WHERE e.trigger='user_frustration' AND e.frustration_quote IS NOT NULL "
+                "AND s.kind IN ('chat','agency','trace') AND (? IS NULL OR e.ts>=?) "
+                "ORDER BY e.ts, e.feedback_id",
+                (since, since),
+            ).fetchall()
+            turns = {(row["session_id"], row["turn_start"]) for row in complaints}
+
+            def calls(session_id: str, turn: int) -> list[dict]:
+                return [
+                    dict(call)
+                    for call in db.execute(
+                        "SELECT tool, command, outcome, exit_code, stderr_tail FROM tool_calls "
+                        "WHERE session_id=? AND turn_index=? ORDER BY seq",
+                        (session_id, turn),
+                    )
+                ]
+
+            for row in complaints:
+                session, turn = row["session_id"], row["turn_start"]
+                accepted = None
+                if turn < row["last_turn"]:
+                    accepted = (session, turn + 1) not in turns
+                rows.append(
+                    {
+                        "feedback_id": row["feedback_id"],
+                        "quote": row["frustration_quote"],
+                        "before": calls(session, turn - 1),
+                        "after": calls(session, turn),
+                        "accepted": accepted,
+                        "desired_outcome": row["desired_outcome"],
+                        "prompt_version": row["prompt_version"],
+                    }
+                )
+        return rows
 
     def _ordered_calls(self, *, since: str | None = None) -> list[dict]:
         with self._connect() as db:
@@ -1676,7 +1741,9 @@ class FeedbackLog:
             for session in db.execute("SELECT * FROM sessions"):
                 if session["transcript_purged_at"]:
                     continue
-                started = datetime.fromisoformat(session["started_at"]).astimezone(UTC)
+                started = datetime.fromisoformat(
+                    session["imported_at"] or session["started_at"]
+                ).astimezone(UTC)
                 age = (moment - started).days
                 cited = db.execute(
                     "SELECT 1 FROM events WHERE session_id=?", (session["session_id"],)
@@ -1710,20 +1777,30 @@ class FeedbackLog:
         calls = 0
         frustrations = 0
         # A tool call and its result arrive as two events; the call names the tool and holds
-        # the command, the result holds the outcome. Parallel calls arrive before their
-        # results, in the same order, so pair them first-in, first-out and record one call.
+        # the command, the result holds the outcome. A v2 pack gives both the same call_id.
+        # A v1 pack has none, so calls are paired first-in, first-out, which misattributes
+        # results of parallel calls that come back out of order.
         pending: deque[tuple[str, str | None]] = deque()
+        by_id: dict[str, tuple[str, str | None]] = {}
         for event in pack["events"]:
             content = event["content"]
+            call_id = event.get("call_id")
             if event["role"] in {"user", "human"}:
                 noted = self.note(content, session_id)
                 frustrations += int(noted["interview_required"])
             elif event["kind"] == "tool_call":
-                pending.append((event.get("tool_name") or "tool", called_command(content)))
+                called = (event.get("tool_name") or "tool", called_command(content))
+                if call_id:
+                    by_id[call_id] = called
+                else:
+                    pending.append(called)
             elif event["role"] == "tool" or event.get("tool_name"):
-                tool, called = (
-                    pending.popleft() if pending else (event.get("tool_name") or "tool", None)
-                )
+                if call_id and call_id in by_id:
+                    tool, called = by_id.pop(call_id)
+                elif pending:
+                    tool, called = pending.popleft()
+                else:
+                    tool, called = event.get("tool_name") or "tool", None
                 command, exit_code, outcome, stdout, stderr = read_tool_result(
                     content, claude=event["source"] == "claude-code"
                 )
@@ -1744,11 +1821,11 @@ class FeedbackLog:
             "frustration_lines": frustrations,
         }
 
-    def ingest_claude(self, path: Path) -> dict:
+    def ingest_claude(self, path: Path, *, kind: str = "trace") -> dict:
         """Import one finished Claude Code session file. A session already imported is skipped."""
         from . import claude
 
-        return self._ingest_session(path, claude, prefix="cc_", agent="claude-code")
+        return self._ingest_session(path, claude, prefix="cc_", agent="claude-code", kind=kind)
 
     def ingest_codex(self, path: Path, *, kind: str = "trace") -> dict:
         """Import one finished Codex rollout file. A session already imported is skipped."""
@@ -1771,16 +1848,37 @@ class FeedbackLog:
         # the agent's version.
         harness = f"{agent} {info.version}"
         text = self.redactor.redact(info.instructions)[0] if info.instructions else harness
-        self.start_session(
-            kind=kind,
-            session_id=session_id,
-            model=info.model,
-            text=text,
-            harness_version=harness,
-        )
-        calls = errors = frustrations = 0
-        for item in reader.read_session(path):
-            if isinstance(item, ToolCall):
+        imported_at = self._now()
+        calls = errors = complaints = inherited = 0
+        try:
+            # Rows carry the time the session file recorded, not the time of the import.
+            self._event_time = info.started
+            self.start_session(
+                kind=kind,
+                session_id=session_id,
+                model=info.model,
+                text=text,
+                harness_version=harness,
+                imported_at=imported_at,
+            )
+            # A resumed or forked session file starts with a copy of its parent's history.
+            # Leading calls already imported from another session (Claude Code and Codex call
+            # ids are unique) are skipped, with the lines the person typed before them, so
+            # the copy is not counted twice.
+            copied = self._imported_call_ids(prefix)
+            in_copy = bool(copied)
+            waiting: list[str] = []
+            for item in reader.read_session(path):
+                self._event_time = item.at or self._event_time
+                if not isinstance(item, ToolCall):
+                    waiting.append(item.text)
+                    continue
+                if in_copy and item.tool_use_id in copied:
+                    inherited += 1
+                    waiting.clear()
+                    continue
+                in_copy = False
+                complaints += self._note_lines(session_id, waiting)
                 recorded = self.record_call(
                     session_id,
                     tool=item.tool,
@@ -1794,17 +1892,72 @@ class FeedbackLog:
                 )
                 calls += 1
                 errors += int(recorded["is_error"])
-            else:
-                frustrations += int(self.note(item.text, session_id)["interview_required"])
-        self.end_session(session_id)
+            complaints += self._note_lines(session_id, waiting)
+            self.end_session(session_id)
+        finally:
+            self._event_time = None
         return {
             "ingested": True,
             "session_id": session_id,
             "file": path.name,
             "calls": calls,
             "errors": errors,
-            "frustration_lines": frustrations,
+            "frustration_lines": complaints,
+            "inherited_calls": inherited,
         }
+
+    def _imported_call_ids(self, prefix: str) -> set[str]:
+        with self._connect() as db:
+            return {
+                row[0]
+                for row in db.execute(
+                    "SELECT tool_use_id FROM tool_calls WHERE substr(session_id, 1, ?)=?",
+                    (len(prefix), prefix),
+                )
+            }
+
+    def _note_lines(self, session_id: str, lines: list[str]) -> int:
+        """Record the person's lines; return how many were complaints."""
+        complaints = 0
+        for text in lines:
+            if self.note(text, session_id)["interview_required"]:
+                self._record_complaint(session_id)
+                complaints += 1
+        lines.clear()
+        return complaints
+
+    def _record_complaint(self, session_id: str) -> None:
+        """Keep a complaint typed in an imported session as a feedback event.
+
+        Nobody can be interviewed about a finished session, so the event links the calls of
+        the turn the person complained about; `export --format corrections` pairs them with
+        what the agent did next.
+        """
+        with self._connect() as db:
+            session = self._locked(db, session_id)
+            previous = [
+                row["tool_call_id"]
+                for row in db.execute(
+                    "SELECT tool_call_id FROM tool_calls WHERE session_id=? AND turn_index=? "
+                    "ORDER BY tool_call_id",
+                    (session_id, session["turn_index"] - 1),
+                )
+            ]
+            self._open_event(
+                db,
+                session_id=session_id,
+                trigger="user_frustration",
+                frustration_source="imported",
+                fingerprint=self._latest_fingerprint(db, session_id),
+                call_ids=previous,
+                redactions=0,
+                analyzer=None,
+                agent_summary="",
+                quote=session["pending_frustration"],
+            )
+            db.execute(
+                "UPDATE sessions SET pending_frustration=NULL WHERE session_id=?", (session_id,)
+            )
 
     def validate(self) -> dict:
         return validate_tasks()

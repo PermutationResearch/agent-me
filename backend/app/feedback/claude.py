@@ -31,11 +31,15 @@ MAX_COMMAND = 100_000
 INSTRUCTION_HEADER = re.compile(r"^Contents of (/\S+?\.md) \([^)\n]*\):[ \t]*$", re.M)
 INSTRUCTION_FILES = {"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md"}
 DIGEST_LETTERS = str.maketrans("0123456789abcdef", "ghijklmnopqrstuv")
+# Text the person pasted (a log, an email, another agent's report) is not what they said.
+PASTED = re.compile(r"<pasted_content\b[^>]*>.*?</pasted_content\b[^>]*>", re.S)
 
 
 @dataclass(frozen=True)
 class UserLine:
     text: str
+    # When the person sent it, from the session file; None if the file has no timestamp.
+    at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -48,6 +52,8 @@ class ToolCall:
     stderr: str
     duration_ms: int
     tool_use_id: str
+    # When the result came back, from the session file.
+    at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -57,6 +63,8 @@ class SessionInfo:
     model: str | None
     # CLAUDE.md / AGENTS.md text Claude Code loaded, as "# path" sections; None if not found.
     instructions: str | None = None
+    # The first timestamp in the file: when the session started.
+    started: datetime | None = None
 
 
 def _text(content) -> str:
@@ -137,8 +145,9 @@ def instructions(text: str) -> str | None:
 
 
 def session_info(path: Path) -> SessionInfo:
-    session_id, version, model, loaded = None, None, None, None
+    session_id, version, model, loaded, started = None, None, None, None, None
     for row in _rows(path):
+        started = started or _time(row.get("timestamp"))
         session_id = session_id or (
             row.get("sessionId") if isinstance(row.get("sessionId"), str) else None
         )
@@ -157,9 +166,9 @@ def session_info(path: Path) -> SessionInfo:
                 ),
                 None,
             )
-        if session_id and version and model and loaded:
+        if session_id and version and model and loaded and started:
             break
-    return SessionInfo(session_id or path.stem, version or "unknown", model, loaded)
+    return SessionInfo(session_id or path.stem, version or "unknown", model, loaded, started)
 
 
 def read_session(path: Path) -> Iterator[UserLine | ToolCall]:
@@ -180,8 +189,9 @@ def read_session(path: Path) -> Iterator[UserLine | ToolCall]:
             continue
         typed = not (row.get("isMeta") or row.get("isCompactSummary") or row.get("isSidechain"))
         if isinstance(content, str):
+            content = PASTED.sub("", content)
             if typed and content.strip() and not HARNESS.search(content):
-                yield UserLine(content)
+                yield UserLine(content, stamp)
             continue
         if not isinstance(content, list):
             continue
@@ -189,9 +199,9 @@ def read_session(path: Path) -> Iterator[UserLine | ToolCall]:
         if typed:
             for block in content:
                 if isinstance(block, dict) and block.get("type") == "text":
-                    text = block.get("text")
-                    if isinstance(text, str) and text.strip() and not HARNESS.search(text):
-                        yield UserLine(text)
+                    text = PASTED.sub("", block.get("text") or "")
+                    if text.strip() and not HARNESS.search(text):
+                        yield UserLine(text, stamp)
         detail = row.get("toolUseResult") if len(results) == 1 else None
         for block in results:
             use_id = str(block.get("tool_use_id"))
@@ -235,4 +245,5 @@ def _call(tool, command, started, finished, use_id, block, detail) -> ToolCall:
         stderr=stderr[:MAX_STREAM],
         duration_ms=duration,
         tool_use_id=use_id,
+        at=finished or started,
     )

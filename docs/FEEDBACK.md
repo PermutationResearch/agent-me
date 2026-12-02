@@ -2,9 +2,9 @@
 
 The feedback log records how the local agent used tools, which failures repeated, and what the owner said should have happened. It lives in the same private data directory as the memory database, in `feedback/`, and it is not part of personal memory.
 
-Transcripts are redacted before they are written. The directory is mode `0700` and the database, transcripts, and exports are mode `0600` on POSIX. Redaction is best-effort: review exports before they leave the machine. Confirmed personal memories are unchanged; this log does not rewrite chat history.
+Transcripts are redacted before they are written. The rules cover private keys (PEM and PGP, also when the END line was cut off), credentials in URLs, `Authorization` headers, `curl -u` and `mysql -p` passwords, `key = value` assignments whose value looks like a literal (`const token = getToken()` is left alone), common token formats (Anthropic, OpenAI, Stripe, GitHub, GitLab, AWS, Slack, Google, Hugging Face, npm, SendGrid, Grafana, JWT), Slack and Discord webhook URLs, home directories (including the `-Users-name-` form in Claude Code project folders), and email addresses (not `git@host:repo` remotes). The directory is mode `0700` and the database, transcripts, and exports are mode `0600` on POSIX. Redaction is best-effort: review exports before they leave the machine. Confirmed personal memories are unchanged; this log does not rewrite chat history.
 
-Nothing here calls a model except `feedback trial`, which reruns Codex and only when you pass `--confirm-spend`. Diagnosis is a deterministic reading of the exit class and error text, or a JSON file you supply from your own analyzer. Replay compares a harness file you wrote with the recorded failure; it does not run a shell. Approving an improvement stores your decision. It does not edit a prompt file.
+Nothing here calls a model except `feedback trial`, which reruns Codex or Claude Code and only when you pass `--confirm-spend`. Diagnosis is a deterministic reading of the exit class and error text, or a JSON file you supply from your own analyzer. Replay compares a harness file you wrote with the recorded failure; it does not run a shell. Approving an improvement stores your decision. It does not edit a prompt file.
 
 ## Commands
 
@@ -92,7 +92,7 @@ Replay and the gate grade results that the candidate file states itself. They ch
 
 ## Trials: rerunning the agent
 
-`feedback trial` runs Codex on real tasks under your current instructions and under a candidate, and compares the failure rates. Without `--confirm-spend` it prints the plan and runs nothing.
+`feedback trial` runs Codex (`--agent codex`, the default) or Claude Code (`--agent claude`) on real tasks under your current instructions and under a candidate, and compares the failure rates. Without `--confirm-spend` it prints the plan and runs nothing.
 
 ```bash
 PYTHONPATH=backend .venv/bin/python -m app.agent_cli --data-dir private feedback trial \
@@ -100,17 +100,19 @@ PYTHONPATH=backend .venv/bin/python -m app.agent_cli --data-dir private feedback
   --baseline AGENTS.md --candidate AGENTS.candidate.md --runs 3 --improvement IMPROVEMENT_ID
 ```
 
-- Each run works in a fresh `git clone` of `--repo`: committed files only, so uncommitted and untracked files never reach the agent. The arm's file is written as the clone's `AGENTS.md`, and Codex runs with `--sandbox workspace-write`. The clone is deleted after the run.
-- Runs alternate between the two arms. Each Codex session is imported as kind `trial`, which `feedback metrics` leaves out, and stays in Codex's own `~/.codex/sessions`.
+- Each run works in a fresh `git clone` of `--repo`: committed files only, so uncommitted and untracked files never reach the agent. The arm's file is written as the clone's `AGENTS.md` for Codex or `CLAUDE.md` for Claude Code, replacing a committed one. The clone is deleted after the run.
+- Codex runs as `codex exec --json --sandbox workspace-write`. Claude Code runs as `claude -p --output-format stream-json` with `--permission-mode acceptEdits`, a fixed `--session-id`, no MCP servers (`--strict-mcp-config` with an empty config), and its Bash sandbox on: writes limited to the clone and `$TMPDIR`, sandboxed commands allowed without asking, no retry outside the sandbox, and no start where the sandbox is unavailable. Commands that need a permission the run does not have are denied and count as failures in both arms alike.
+- Runs alternate between the two arms. Each session is imported as kind `trial`, which `feedback metrics` leaves out, and stays where the agent wrote it (`~/.codex/sessions`, or `~/.claude/projects` under `CLAUDE_CONFIG_DIR` if set).
 - The report gives, per arm, calls, failures, failure streaks per 100 calls with a Wilson 95% interval, the runs in which the improvement's fingerprint recurred, and the token usage Codex reported. The verdict says the candidate is better or worse only when the two intervals do not overlap; otherwise it says the sample is too small.
-- Every run spends model usage on your Codex account: `--runs` times two arms times the number of tasks. At most 10 runs and 5 tasks.
-- Only Codex is supported. Your global Codex configuration (`~/.codex/AGENTS.md`, MCP servers) applies to both arms alike.
+- Every run spends model usage on your account: `--runs` times two arms times the number of tasks. At most 10 runs and 5 tasks.
+- Your global configuration (`~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, Codex MCP servers, hooks) and any other committed instruction file in the repository (such as `.claude/CLAUDE.md`) apply to both arms alike. The `codex` or `claude` command must be installed and signed in.
 
 ## Export and retention
 
-`feedback export --format jsonl`, `csv`, `pairs`, or `repairs` writes mode `0600` under the feedback directory unless you pass `--out`. Exports are redacted again. These files are training-example candidates, not a training run; review them before use.
+`feedback export --format jsonl`, `csv`, `pairs`, `repairs`, or `corrections` writes mode `0600` under the feedback directory unless you pass `--out`. Exports are redacted again. These files are training-example candidates, not a training run; review them before use.
 
 - `pairs` keeps rows that have a desired outcome from an interview: `bad_output` and `desired_outcome`.
+- `corrections` needs no interview either. Each complaint the person typed (live, or found in an imported session) becomes a row: `person_said`, `agent_before` (the calls of the turn they objected to), `agent_after` (what the agent did next), and `accepted`, which is true when their next line was not another complaint, false when it was, and null when the session ended there. Assistant text is not recorded, so both sides are tool calls, as in `repairs`. An interview answer, when there is one, is kept as `desired_outcome`.
 - `repairs` needs no interview. It pairs a failed shell command with the agent's own fix later in the same session: `failed_command`, `error`, `fixed_command`. The fix runs the same program within six calls, differs from the failed command, and shares at least half its words with it; an identical retry that passes is not a fix. Non-shell calls are skipped.
 
 `feedback gc` deletes transcripts for sessions with no feedback event after 30 days, cited chat transcripts after 365 days, and replay/eval transcripts after 30 days. SQLite rows remain, so the metric history stays. A purged transcript cannot be replayed. `feedback session start` also runs this cleanup.
@@ -131,7 +133,9 @@ PYTHONPATH=backend .venv/bin/python -m app.agent_cli --data-dir private feedback
 - Each tool result is matched to its call by `tool_use_id`, so parallel calls keep their own command and outcome.
 - A failed shell command keeps its exit code (`Exit code 127`) and Claude Code's separate stdout and stderr. Any other result Claude Code marks as an error counts as a failure with no exit code; an unmarked result counts as a success. An interrupted call counts as `interrupted`.
 - A shell call's command is its command line. Any other tool is recorded as its name plus a digest of its input, so different inputs are different calls and file contents or message bodies are not copied into the log.
-- Lines the person typed go through the same frustration check as `feedback note`. Text Claude Code or a harness injects (`<system-reminder>`, `isMeta`, compaction summaries) and subagent prompts are skipped. An imported complaint still needs `feedback interview` to become a training pair.
+- Lines the person typed go through the same frustration check as `feedback note`. Text Claude Code or a harness injects (`<system-reminder>`, `isMeta`, compaction summaries), text the person pasted (`<pasted_content>` blocks), and subagent prompts are skipped. A complaint becomes a feedback event linked to the calls it was about, and is exported by `--format corrections`; nobody is asked to fill in an interview about a finished session.
+- Rows keep the time the session file recorded: the session's start, each call and each line. `feedback versions` therefore dates a version by its earliest session, and `--since` filters by when the work happened. Transcript retention (`feedback gc`) counts from the import, so importing an old session does not delete its transcript at once.
+- A resumed or forked session file starts with a copy of its parent's history. Leading calls already imported from another session (Claude Code and Codex call ids are unique) are skipped, with the lines typed before them, and counted as `inherited_calls`.
 - The prompt version is the instruction files Claude Code loaded and wrote into the session (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, not the auto-memory), redacted. Editing one of them starts a new version, so the metric compares your instruction edits. A session without that block is versioned by `claude-code <version>`. `feedback versions` lists each version with its files and session count, and `feedback versions --show ID` prints its text.
 - A session is imported once. Import finished sessions: calls added to a file after its import are not read.
 
@@ -140,10 +144,10 @@ PYTHONPATH=backend .venv/bin/python -m app.agent_cli --data-dir private feedback
 - Results are matched to calls by `call_id`.
 - A code-mode `exec` script can run several shell commands. Each becomes its own call when the commands in the script line up with the `exit_code` results in its output; otherwise the script is one call. `Script failed` is a failure.
 - The older shell tool reads `Process exited with code N`.
-- Codex does not mark failed results of non-shell tools, so those count as successes.
+- Codex does not mark failed results of non-shell tools, so a failure is read from the output: an MCP result with `"isError": true`, a `js` cell whose output starts with an uncaught error (`Error: ...`, `x is not defined`) or a kernel message saying the cell did not run, and the older shell tool's `metadata.exit_code`. A non-shell result with none of these counts as a success. When a script fails after its shell commands passed (an `apply_patch` inside it, say), the call is named after the script.
 - The AGENTS.md text Codex loaded (`<INSTRUCTIONS>`) sets the prompt version, labelled `codex <version>`. Subagent prompts are not treated as the person speaking.
 
-`feedback ingest-trace PACK.json` reads a portable trace pack, redacts it again, and records tool rows. A second import of the same pack is a no-op. Tool text that contains `exit_code:` and `command:` is stored as a real execution. A Claude Code pack is read the same way as above, except that a pack has no `tool_use_id`: calls and results are paired in order, which misattributes results of parallel calls (in one test on real sessions, 620 of 731 pairs were right). Prefer `ingest-claude` for Claude Code. Tool text from other sources is kept as an unstructured trace and is left out of the failure rate.
+`feedback ingest-trace PACK.json` reads a portable trace pack, redacts it again, and records tool rows. A second import of the same pack is a no-op. Tool text that contains `exit_code:` and `command:` is stored as a real execution. A Claude Code pack is read the same way as above. A v2 pack gives each tool call and its result the same `call_id`, and they are paired by it. A v1 pack has none: calls and results are paired in order, which misattributes results of parallel calls (in one test on real sessions, 620 of 731 pairs were right). Tool text from other sources is kept as an unstructured trace and is left out of the failure rate.
 
 ## Checks
 

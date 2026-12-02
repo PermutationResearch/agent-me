@@ -202,3 +202,42 @@ def repair_pairs(calls: list[dict], redactor: Redactor) -> list[dict]:
             )
             break
     return pairs
+
+
+CORRECTION_ERROR = 2000
+
+
+def _correction_call(call: dict, redactor: Redactor) -> dict:
+    return {
+        "tool": call["tool"],
+        "command": _text(redactor, call["command"]),
+        "outcome": call["outcome"],
+        "exit_code": call["exit_code"],
+        "error": _text(redactor, (call["stderr_tail"] or "")[-CORRECTION_ERROR:]),
+    }
+
+
+def corrections(rows: list[dict], redactor: Redactor) -> list[dict]:
+    """A complaint the person typed, with the agent's calls before and after it.
+
+    `agent_before` is the turn the person objected to; `agent_after` is what the agent did in
+    response. `accepted` is true when the person's next line was not another complaint, false
+    when it was, and null when the session ended there. Assistant text is not recorded, so
+    both sides are tool calls. Rows without any calls are left out.
+    """
+    out = []
+    for row in rows:
+        if not row["before"] and not row["after"]:
+            continue
+        out.append(
+            {
+                "feedback_id": row["feedback_id"],
+                "person_said": _text(redactor, row["quote"]),
+                "agent_before": [_correction_call(call, redactor) for call in row["before"]],
+                "agent_after": [_correction_call(call, redactor) for call in row["after"]],
+                "accepted": row["accepted"],
+                "desired_outcome": _text(redactor, row["desired_outcome"]) or None,
+                "prompt_version": row["prompt_version"],
+            }
+        )
+    return out

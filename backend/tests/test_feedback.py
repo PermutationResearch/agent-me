@@ -1,8 +1,9 @@
+import hashlib
 import json
 import os
 import stat
 import subprocess
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -670,7 +671,10 @@ def test_claude_session_pairs_parallel_results_by_id_and_skips_injected_text(tmp
     assert (imported["calls"], imported["errors"]) == (2, 1), imported
     assert imported["frustration_lines"] == 1, imported
     assert recorder.ingest_claude(session)["ingested"] is False
-    [event] = recorder.events()
+    events = {event["trigger"]: event for event in recorder.events()}
+    assert sorted(events) == ["harness_backstop", "user_frustration"], events
+    assert events["user_frustration"]["frustration_source"] == "imported", events
+    event = events["harness_backstop"]
     assert (event["command_head"], event["exit_code"]) == ("cargo build", 127), event
     assert event["stderr_tail"] == "cargo: command not found", event
     [row] = recorder.metrics()
@@ -718,7 +722,7 @@ def claude_session_with_instructions(path, session_id, claude_md, memory_md):
                 "content": [
                     {
                         "type": "tool_use",
-                        "id": "t",
+                        "id": f"t-{session_id}",
                         "name": "Bash",
                         "input": {"command": "make test"},
                     }
@@ -729,7 +733,11 @@ def claude_session_with_instructions(path, session_id, claude_md, memory_md):
             "type": "user",
             "sessionId": session_id,
             "version": "2.1.0",
-            "message": {"content": [{"type": "tool_result", "tool_use_id": "t", "content": "ok"}]},
+            "message": {
+                "content": [
+                    {"type": "tool_result", "tool_use_id": f"t-{session_id}", "content": "ok"}
+                ]
+            },
         },
     ]
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
@@ -870,8 +878,9 @@ def test_codex_session_records_each_shell_command_with_its_exit_code(tmp_path):
 def fake_codex(codex_home, seen):
     """Stands in for `codex exec`: fails `cargo build` unless AGENTS.md mentions PATH."""
 
-    def run(command, timeout):
+    def run(command, timeout, cwd):
         work = Path(command[command.index("-C") + 1])
+        assert work == cwd, (work, cwd)
         seen.append(sorted(path.name for path in work.iterdir()))
         instructions = (work / "AGENTS.md").read_text()
         thread = f"thread-{len(seen)}"
@@ -886,12 +895,14 @@ def fake_codex(codex_home, seen):
             codex_item(
                 {
                     "type": "function_call",
-                    "call_id": "c",
+                    "call_id": f"c-{thread}",
                     "name": "exec_command",
                     "arguments": json.dumps({"cmd": "cargo build"}),
                 }
             ),
-            codex_item({"type": "function_call_output", "call_id": "c", "output": output}),
+            codex_item(
+                {"type": "function_call_output", "call_id": f"c-{thread}", "output": output}
+            ),
         ]
         folder = codex_home / "sessions" / "2026" / "12" / "02"
         folder.mkdir(parents=True, exist_ok=True)
@@ -937,7 +948,7 @@ def test_trial_reruns_the_agent_under_both_instruction_files_and_compares(tmp_pa
         candidate="Check that cargo is on PATH first.",
         improvement_id=improvement["improvement_id"],
         runner=fake_codex(tmp_path / "codex", seen),
-        codex_home=tmp_path / "codex",
+        agent_home=tmp_path / "codex",
     )
     assert len(seen) == 10 and all("secret.txt" not in names for names in seen), seen
     base, cand = report["arms"]["baseline"], report["arms"]["candidate"]
@@ -1031,3 +1042,296 @@ def test_cli_session_bad_metrics_and_validate(tmp_path, capsys):
     assert status == 0 and metrics[0]["streak_rate"]["count"] == 1
     assert call("feedback", "eval", "validate")[1]["status"] == "ok"
     assert call("feedback", "bad")[0] == 0
+
+
+def fake_claude(claude_home, commands):
+    """Stands in for `claude -p`: fails `cargo build` unless CLAUDE.md mentions PATH."""
+
+    def run(command, timeout, cwd):
+        commands.append(command)
+        session = command[command.index("--session-id") + 1]
+        ok = "PATH" in (cwd / "CLAUDE.md").read_text()
+        result = {"type": "tool_result", "tool_use_id": f"t-{session}", "content": "Finished"}
+        if not ok:
+            result.update(is_error=True, content="Exit code 127\ncargo: command not found")
+        rows = [
+            {
+                "type": "assistant",
+                "sessionId": session,
+                "version": "2.1.334",
+                "timestamp": "2026-12-02T00:00:00Z",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": f"t-{session}",
+                            "name": "Bash",
+                            "input": {"command": "cargo build"},
+                        }
+                    ]
+                },
+            },
+            {"type": "user", "sessionId": session, "message": {"content": [result]}},
+        ]
+        folder = claude_home / "projects" / "-private-tmp-agent-me-trial-x-work"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"{session}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        events = [
+            {"type": "system", "subtype": "init", "session_id": session},
+            {"type": "result", "session_id": session, "usage": {"input_tokens": 7}},
+        ]
+        return 0, "".join(json.dumps(event) + "\n" for event in events)
+
+    return run
+
+
+def test_trial_runs_claude_code_in_its_sandbox_under_each_claude_md(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "CLAUDE.md").write_text("committed instructions\n")
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "init"], check=True)
+    commands = []
+    report = run_trial(
+        log(tmp_path / "data"),
+        repo=repo,
+        tasks=["build it"],
+        runs=4,
+        agent="claude",
+        baseline="Build with cargo.",
+        candidate="Check that cargo is on PATH first.",
+        runner=fake_claude(tmp_path / "claude", commands),
+        agent_home=tmp_path / "claude",
+    )
+    base, cand = report["arms"]["baseline"], report["arms"]["candidate"]
+    assert (base["runs_with_session"], base["errors"], cand["errors"]) == (4, 4, 0), report
+    assert base["usage"] == {"input_tokens": 28}, base
+    command = commands[0]
+    settings = json.loads(command[command.index("--settings") + 1])
+    assert settings["sandbox"]["enabled"] and not settings["sandbox"]["allowUnsandboxedCommands"]
+    assert "--strict-mcp-config" in command and command[:2] == ["claude", "-p"], command
+    assert report["plan"]["instructions_file"] == "CLAUDE.md", report["plan"]
+
+
+def test_codex_failures_of_non_shell_tools_are_read_from_their_output(tmp_path):
+    def call(call_id, name, kind="function_call"):
+        field = "arguments" if kind == "function_call" else "input"
+        return codex_item({"type": kind, "call_id": call_id, "name": name, field: "{}"})
+
+    def output(call_id, value, kind="function_call_output"):
+        return codex_item({"type": kind, "call_id": call_id, "output": value})
+
+    def cell(text):
+        header = {"type": "input_text", "text": "Wall time: 0.1 seconds\nOutput:"}
+        return [header, {"type": "input_text", "text": text}]
+
+    mcp = '{"content":[{"type":"text","text":"rate limited"}],"isError":true}'
+    rows = [
+        {"type": "session_meta", "payload": {"id": "cx-tools", "cli_version": "0.163.0"}},
+        call("j1", "js"),
+        output("j1", cell("Error: selector deadline exceeded")),
+        call("j2", "js"),
+        output("j2", cell("Browser tab: 4, Title: Error: page title")),
+        call("j3", "js"),
+        output("j3", cell("browser is not defined")),
+        call("m1", "exec", "custom_tool_call"),
+        output("m1", f"Script completed\nOutput:\n{mcp}", "custom_tool_call_output"),
+        call("s1", "shell"),
+        output("s1", json.dumps({"output": "boom", "metadata": {"exit_code": 2}})),
+    ]
+    recorder = log(tmp_path)
+    recorder.ingest_codex(codex_rollout(tmp_path / "rollout.jsonl", rows))
+    outcomes = [(row["tool"], row["outcome"], row["exit_code"]) for row in recorder.calls()]
+    assert sorted(outcomes) == sorted(
+        [
+            ("js", "nonzero", None),
+            ("js", "ok", 0),
+            ("js", "nonzero", None),
+            ("exec", "nonzero", None),
+            ("shell", "nonzero", 2),
+        ]
+    ), outcomes
+
+
+def claude_rows(session_id, stamp, lines):
+    """A Claude Code session: each line is a person's text or a (command, exit code) call."""
+    rows = []
+    for index, line in enumerate(lines):
+        base = {"sessionId": session_id, "version": "2.1.0", "timestamp": f"{stamp}:{index:02d}Z"}
+        if isinstance(line, str):
+            rows.append({**base, "type": "user", "message": {"content": line}})
+            continue
+        command, code = line
+        use = {
+            "type": "tool_use",
+            "id": f"{session_id}-t{index}",
+            "name": "Bash",
+            "input": {"command": command},
+        }
+        result = {"type": "tool_result", "tool_use_id": f"{session_id}-t{index}", "content": "done"}
+        if code:
+            result.update(
+                is_error=True, content=f"Exit code {code}\nmake: *** [build] Error {code}"
+            )
+        rows.append({**base, "type": "assistant", "message": {"content": [use]}})
+        rows.append({**base, "type": "user", "message": {"content": [result]}})
+    return "".join(json.dumps(row) + "\n" for row in rows)
+
+
+def test_imported_sessions_keep_their_own_time_and_retention_counts_from_import(tmp_path):
+    now = datetime(2026, 12, 2, tzinfo=UTC)
+    recorder = log(tmp_path, clock=lambda: now)
+    newer = tmp_path / "newer.jsonl"
+    newer.write_text(claude_rows("s-new", "2026-11-20T10:00", ["build", ("make", 0)]))
+    older = tmp_path / "older.jsonl"
+    older.write_text(claude_rows("s-old", "2026-01-05T09:00", ["build", ("make", 2)]))
+    recorder.ingest_claude(newer)
+    imported = recorder.ingest_claude(older)
+    session = recorder.session(imported["session_id"])
+    assert session["started_at"].startswith("2026-01-05T09:00"), session
+    assert session["ended_at"].startswith("2026-01-05T09:00"), session
+    assert {row["ts"][:10] for row in recorder.calls()} == {"2026-01-05", "2026-11-20"}
+    [version] = recorder.versions()
+    assert version["first_recorded"].startswith("2026-01-05"), version
+    assert recorder.gc()["purged"] == [], "an old session imported today is not purged today"
+    later = (now + timedelta(days=30)).isoformat()
+    assert imported["session_id"] in recorder.gc(as_of=later)["purged"]
+
+
+def test_imported_complaint_is_exported_with_the_calls_before_and_after_it(tmp_path):
+    session = tmp_path / "complaint.jsonl"
+    session.write_text(
+        claude_rows(
+            "s-complaint",
+            "2026-11-20T10:00",
+            [
+                "build the app",
+                ("make", 2),
+                "this is wrong, use the release target",
+                ("make release", 0),
+                "thanks",
+            ],
+        )
+    )
+    recorder = log(tmp_path)
+    assert recorder.ingest_claude(session)["frustration_lines"] == 1
+    written = recorder.write_export("corrections", str(tmp_path / "corrections.jsonl"))
+    assert written["pairs"] == 1, written
+    [row] = [json.loads(line) for line in Path(written["path"]).read_text().splitlines()]
+    assert row["person_said"] == "this is wrong, use the release target", row
+    assert [call["command"] for call in row["agent_before"]] == ["make"], row
+    assert row["agent_before"][0]["exit_code"] == 2, row
+    assert [call["command"] for call in row["agent_after"]] == ["make release"], row
+    assert row["accepted"] is True, row
+
+
+def test_v2_trace_pack_pairs_parallel_results_by_call_id(tmp_path):
+    from app.trace_pack import canonical
+
+    pack = json.loads(Path(__file__).with_name("trace_pack_claude_fixture.json").read_text())
+    template = pack["events"][1]
+    # Two calls run in parallel; their results come back in reverse order.
+    rows = [
+        ("tool_call", "assistant", "Bash", '{"command":"cargo build"}', "a"),
+        ("tool_call", "assistant", "Bash", '{"command":"ls"}', "b"),
+        ("tool_result", "tool", None, "Cargo.toml", "b"),
+        ("tool_result", "tool", None, "[tool error] Exit code 127\ncargo: not found", "a"),
+    ]
+    events = []
+    for index, (kind, role, tool, content, call_id) in enumerate(rows):
+        event = dict(template, id=f"e{index}", kind=kind, role=role, tool_name=tool)
+        event.update(content=content, call_id=call_id)
+        event["content_sha256"] = hashlib.sha256(content.encode()).hexdigest()
+        event["origin"] = dict(template["origin"], line=index + 1, item=0)
+        events.append(event)
+    pack.update(schema="agent-me.trace-pack.v2", id="pack-v2", events=events)
+    pack["files"] = [dict(pack["files"][0], selected_events=len(events))]
+    pack["selection"] = dict(
+        pack["selection"], events=len(events), sources={template["source"]: len(events)}
+    )
+    body = {key: value for key, value in pack.items() if key != "integrity"}
+    pack["integrity"] = {
+        "algorithm": "sha256",
+        "sha256": hashlib.sha256(canonical(body).encode()).hexdigest(),
+    }
+    recorder = log(tmp_path)
+    assert recorder.ingest_trace(pack)["calls"] == 2
+    outcomes = {row["command_head"]: row["exit_code"] for row in recorder.calls()}
+    assert outcomes == {"cargo build": 127, "ls": 0}, outcomes
+
+
+def test_a_forked_session_does_not_count_its_copied_history_again(tmp_path):
+    parent = claude_rows(
+        "s-parent", "2026-11-20T10:00", ["build it", ("make", 2), "ugh this is wrong"]
+    )
+    child = claude_rows("s-child", "2026-11-21T10:00", ["now test it", ("make test", 0)])
+    (tmp_path / "parent.jsonl").write_text(parent)
+    # A fork copies the parent's rows (same tool_use ids) under the new session id.
+    (tmp_path / "child.jsonl").write_text(
+        parent.replace('"sessionId": "s-parent"', '"sessionId": "s-child"') + child
+    )
+    recorder = log(tmp_path)
+    assert recorder.ingest_claude(tmp_path / "parent.jsonl")["frustration_lines"] == 1
+    imported = recorder.ingest_claude(tmp_path / "child.jsonl")
+    assert (imported["calls"], imported["inherited_calls"]) == (1, 1), imported
+    assert sorted(row["exit_code"] for row in recorder.calls()) == [0, 2], recorder.calls()
+
+
+def test_complaints_typed_without_apostrophes_count_and_pasted_text_does_not(tmp_path):
+    from app.feedback.detect import matches_frustration
+
+    for line in (
+        "you didnt run the tests",
+        "thats wrong",
+        "that\u2019s not it",
+        "why did you skip it",
+    ):
+        assert matches_frustration(line), line
+    assert not matches_frustration("run the tests")
+    pasted = (
+        'summarize this\n<pasted_content id="p1">\nugh this is wrong, said someone else\n'
+        '</pasted_content id="p1">'
+    )
+    session = tmp_path / "pasted.jsonl"
+    session.write_text(claude_rows("s-paste", "2026-11-20T10:00", ["build", ("make", 0), pasted]))
+    recorder = log(tmp_path)
+    assert recorder.ingest_claude(session)["frustration_lines"] == 0
+
+
+def test_redaction_covers_common_tokens_and_spares_code(tmp_path):
+    from app.feedback.redact import find_secrets
+
+    redactor = Redactor({})
+    begin = "-----BEGIN " + "ENCRYPTED PRIVATE KEY-----"
+    leaks = {
+        "stripe_key": secret("sk_" + "live_", 24),
+        "npm_token": secret("npm_", 36),
+        "huggingface_token": secret("hf_", 34),
+        "sendgrid_key": "SG." + "a" * 22 + "." + "b" * 22,
+        "google_oauth_token": secret("ya29.", 30),
+        "grafana_token": secret("glsa_", 30),
+        "slack_token": secret("xapp-", 20),
+        "webhook_url": "https://hooks.slack.com/services/" + "T0/B0/" + "c" * 24,
+        "private_key": begin + "\nMIIE" + "x" * 40,
+    }
+    for label, value in leaks.items():
+        cleaned, _ = redactor.redact(f"output: {value} end")
+        assert value not in cleaned and f"[redacted:{label}]" in cleaned, (label, cleaned)
+        assert label in find_secrets(value), label
+    for line, kept in (
+        ("curl -u admin:" + "hunter2x https://x.test", "hunter2x"),
+        ("Authorization: Digest " + "username=a", "username=a"),
+        ("passphrase=" + "correcthorse", "correcthorse"),
+    ):
+        cleaned, _ = redactor.redact(line)
+        assert kept not in cleaned, cleaned
+    for code in (
+        "const token = getToken();",
+        "password: string;",
+        "git clone git@github.com:foo/bar.git",
+    ):
+        assert redactor.redact(code)[0] == code, code
+        assert find_secrets(code) == [], code
+    assert redactor.redact("~/.claude/projects/-Users-alice-app")[0].endswith("-$HOME-app")

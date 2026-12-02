@@ -81,7 +81,9 @@ def add_feedback_parser(commands) -> None:
     gate.add_argument("--harness", type=Path, required=True)
     gate.add_argument("--baseline", type=Path)
     export = sub.add_parser("export")
-    export.add_argument("--format", choices=("jsonl", "csv", "pairs", "repairs"), default="jsonl")
+    export.add_argument(
+        "--format", choices=("jsonl", "csv", "pairs", "repairs", "corrections"), default="jsonl"
+    )
     export.add_argument("--out", type=Path)
     export.add_argument("--since")
     collect = sub.add_parser("gc")
@@ -93,6 +95,7 @@ def add_feedback_parser(commands) -> None:
     codex = sub.add_parser("ingest-codex")
     codex.add_argument("paths", type=Path, nargs="+")
     trial = sub.add_parser("trial")
+    trial.add_argument("--agent", choices=["codex", "claude"], default="codex")
     trial.add_argument("--repo", type=Path, required=True)
     trial.add_argument("--task", action="append", required=True)
     trial.add_argument("--baseline", type=Path, required=True, help="current instructions")
@@ -240,7 +243,7 @@ def dispatch(args):
         from .trial import plan, run_trial
 
         if not args.confirm_spend:
-            return plan(repo=args.repo, tasks=args.task, runs=args.runs, agent="codex")
+            return plan(repo=args.repo, tasks=args.task, runs=args.runs, agent=args.agent)
         return run_trial(
             log,
             repo=args.repo,
@@ -248,6 +251,7 @@ def dispatch(args):
             baseline=args.baseline.read_text(encoding="utf-8"),
             candidate=args.candidate.read_text(encoding="utf-8"),
             runs=args.runs,
+            agent=args.agent,
             timeout=args.timeout,
             improvement_id=args.improvement,
         )

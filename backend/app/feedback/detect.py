@@ -44,6 +44,11 @@ PHRASES = (
     "try again",
     "for the nth time",
     "come on",
+    "that's not it",
+    "that is not it",
+    "why did you",
+    "why would you",
+    "stop doing",
 )
 CORRECTIONS = ("no,", "nope,", "i said", "i meant", "again:")
 UNDO = re.compile(
@@ -179,8 +184,10 @@ def struggle_kind(
 
 
 def matches_frustration(line: str) -> bool:
-    folded = line.casefold()
-    if any(phrase in folded for phrase in PHRASES):
+    folded = line.casefold().replace("\u2019", "'")
+    # "you didnt" and "thats wrong" are typed as often as the spelled-out forms.
+    bare = folded.replace("'", "")
+    if any(phrase in folded or phrase.replace("'", "") in bare for phrase in PHRASES):
         return True
     return any(re.search(rf"\b{re.escape(word)}\b", folded) for word in WORDS)
 

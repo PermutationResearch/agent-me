@@ -3,6 +3,10 @@
 Results are matched to calls by `call_id`. A code-mode `exec` script can run several shell
 commands; each becomes its own call when the commands in the script line up with the exit
 codes in its output, and the script is one call otherwise. Nothing is written here.
+
+Codex has no error flag on tool results, so a failure is read from the output: a non-zero
+exit code, `Script failed`, an MCP result with `"isError": true`, or a `js` cell whose output
+starts with an uncaught error or a kernel message saying the code did not run.
 """
 
 from __future__ import annotations
@@ -10,9 +14,19 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterator
+from datetime import datetime
 from pathlib import Path
 
-from .claude import HARNESS, MAX_COMMAND, MAX_STREAM, SessionInfo, ToolCall, UserLine, _command
+from .claude import (
+    HARNESS,
+    MAX_COMMAND,
+    MAX_STREAM,
+    SessionInfo,
+    ToolCall,
+    UserLine,
+    _command,
+    _time,
+)
 
 SHELL_TOOLS = {"exec_command", "shell", "local_shell", "container.exec"}
 # `cmd:"..."` in a code-mode script, with double, single or back quotes.
@@ -21,6 +35,15 @@ SCRIPT_COMMAND = re.compile(
 )
 PROCESS_EXIT = re.compile(r"(?:Process exited with code|Exit code:?)\s+(-?\d+)")
 INSTRUCTIONS = re.compile(r"<INSTRUCTIONS>\s*(.*?)\s*</INSTRUCTIONS>", re.S)
+# An MCP tool result marked as failed, as JSON or as JSON quoted inside a string.
+MCP_ERROR = re.compile(r'\\?"isError\\?"\s*:\s*true')
+# The `js` tool prints "Wall time: N seconds\nOutput:" and then what the cell produced. These
+# openings are an uncaught exception or the kernel saying the cell did not run to completion.
+JS_FAILURE = re.compile(
+    r"(?:[A-Z]\w*)?Error: |\S+ is not defined$|js execution timed out|"
+    r"transport closed before response|Kernel state was reset after inactivity",
+    re.M,
+)
 
 
 def _rows(path: Path) -> Iterator[dict]:
@@ -70,8 +93,9 @@ def _exit_records(output: str) -> list[dict]:
 
 
 def session_info(path: Path) -> SessionInfo:
-    session_id, version, model, loaded = None, None, None, None
+    session_id, version, model, loaded, started = None, None, None, None, None
     for row in _rows(path):
+        started = started or _time(row.get("timestamp"))
         payload = row["payload"]
         if row.get("type") == "session_meta":
             session_id = session_id or payload.get("id") or payload.get("session_id")
@@ -81,10 +105,10 @@ def session_info(path: Path) -> SessionInfo:
         elif payload.get("type") == "message" and payload.get("role") == "user" and not loaded:
             found = INSTRUCTIONS.search(_text(payload.get("content")))
             loaded = found.group(1).strip() if found else None
-        if session_id and version and model and loaded:
+        if session_id and version and model and loaded and started:
             break
     return SessionInfo(
-        str(session_id or path.stem), str(version or "unknown"), model, loaded or None
+        str(session_id or path.stem), str(version or "unknown"), model, loaded or None, started
     )
 
 
@@ -95,12 +119,13 @@ def read_session(path: Path) -> Iterator[UserLine | ToolCall]:
     for row in _rows(path):
         payload = row["payload"]
         kind = payload.get("type")
+        stamp = _time(row.get("timestamp"))
         if row.get("type") == "session_meta":
             subagent = bool(payload.get("parent_thread_id"))
         elif kind == "message" and payload.get("role") == "user" and not subagent:
             text = _text(payload.get("content"))
             if text.strip() and not HARNESS.search(text):
-                yield UserLine(text)
+                yield UserLine(text, stamp)
         elif kind in {"function_call", "custom_tool_call"}:
             tool = str(payload.get("name") or "tool")[:128]
             raw = payload.get("arguments") if kind == "function_call" else payload.get("input")
@@ -109,7 +134,8 @@ def read_session(path: Path) -> Iterator[UserLine | ToolCall]:
             use_id = str(payload.get("call_id"))
             if use_id in calls:
                 tool, command, nested = calls.pop(use_id)
-                yield from _results(tool, command, nested, _text(payload.get("output")), use_id)
+                output = _text(payload.get("output"))
+                yield from _results(tool, command, nested, output, use_id, stamp)
 
 
 def _call_command(tool: str, raw) -> tuple[str, list[str]]:
@@ -131,7 +157,7 @@ def _call_command(tool: str, raw) -> tuple[str, list[str]]:
 
 
 def _results(
-    tool: str, command: str, nested: list[str], output: str, use_id: str
+    tool: str, command: str, nested: list[str], output: str, use_id: str, at: datetime | None
 ) -> Iterator[ToolCall]:
     records = _exit_records(output)
     if nested and len(records) == len(nested) and not output.startswith("Script failed"):
@@ -142,31 +168,60 @@ def _results(
                 record["exit_code"],
                 str(record.get("output", "")),
                 f"{use_id}:{index}",
+                at,
             )
-        return
-    if output.startswith("Script failed"):
-        yield _call(tool, command, None, output, use_id, failed=True)
         return
     codes = [record["exit_code"] for record in records]
     codes += [int(found) for found in PROCESS_EXIT.findall(output)]
+    codes += _metadata_exit(output)
     failing = [code for code in codes if code != 0]
-    yield _call(
-        tool,
-        command,
-        failing[-1] if failing else (0 if codes else None),
-        output,
-        use_id,
-        failed=bool(failing),
+    failed = (
+        bool(failing)
+        or output.startswith("Script failed")
+        or MCP_ERROR.search(output) is not None
+        or (tool == "js" and JS_FAILURE.match(_js_output(output)) is not None)
     )
+    exit_code = failing[-1] if failing else (None if failed else (0 if codes else None))
+    if nested and failed and not failing:
+        # The script failed after its shell commands passed (an apply_patch inside it, say):
+        # name the script, not a command that succeeded.
+        command = f"exec script ({len(nested)} commands)"
+    yield _call(tool, command, exit_code, output, use_id, at, failed=failed)
+
+
+def _metadata_exit(output: str) -> list[int]:
+    """The older shell tool's `{"output": ..., "metadata": {"exit_code": N}}` result."""
+    if not output.startswith("{"):
+        return []
+    try:
+        value = json.loads(output)
+    except ValueError:
+        return []
+    metadata = value.get("metadata") if isinstance(value, dict) else None
+    code = metadata.get("exit_code") if isinstance(metadata, dict) else None
+    return [code] if isinstance(code, int) and not isinstance(code, bool) else []
+
+
+def _js_output(output: str) -> str:
+    """What a `js` cell printed, after its "Wall time ... Output:" header."""
+    header, found, body = output.partition("Output:\n")
+    return body if found and header.startswith("Wall time") else output
 
 
 def _call(
-    tool: str, command: str, exit_code: int | None, output: str, use_id: str, *, failed=None
+    tool: str,
+    command: str,
+    exit_code: int | None,
+    output: str,
+    use_id: str,
+    at: datetime | None,
+    *,
+    failed=None,
 ) -> ToolCall:
     if failed is None:
         failed = exit_code not in (0, None)
     if not failed and exit_code is None:
-        # Codex does not mark failed non-shell results; an unmarked one counts as a success.
+        # No failure marker found: the call counts as a success.
         exit_code = 0
     return ToolCall(
         tool=tool,
@@ -177,4 +232,5 @@ def _call(
         stderr=output[:MAX_STREAM] if failed else "",
         duration_ms=0,
         tool_use_id=use_id,
+        at=at,
     )

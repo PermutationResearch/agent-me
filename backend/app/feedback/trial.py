@@ -1,9 +1,10 @@
 """Rerun an agent on real tasks under two instruction files and compare its failure rates.
 
 Each run works in a fresh `git clone` of the repository (committed files only), with the arm's
-instructions written as the clone's AGENTS.md, inside Codex's workspace-write sandbox. The
-session Codex records is imported as kind "trial", which the main metric leaves out, and the
-two arms are compared on failure streaks per 100 tool calls with Wilson 95% intervals.
+instructions written as the file the agent reads (AGENTS.md for Codex, CLAUDE.md for Claude
+Code), inside the agent's own sandbox. The session the agent records is imported as kind
+"trial", which the main metric leaves out, and the two arms are compared on failure streaks
+per 100 tool calls with Wilson 95% intervals.
 
 Runs spend model usage on the person's account, so nothing runs without `confirm_spend`.
 """
@@ -14,7 +15,9 @@ import json
 import os
 import subprocess
 import tempfile
+import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from .metrics import _rate
@@ -22,12 +25,41 @@ from .metrics import _rate
 MAX_RUNS = 10
 MAX_TASKS = 5
 ARMS = ("baseline", "candidate")
-Runner = Callable[[list[str], int], tuple[int, str]]
+Runner = Callable[[list[str], int, Path], tuple[int, str]]
+# Claude Code's built-in sandbox: Bash may write only inside the clone (and $TMPDIR), runs
+# sandboxed commands without asking, never retries outside the sandbox, and refuses to start
+# where the sandbox is unavailable.
+CLAUDE_SETTINGS = {
+    "sandbox": {
+        "enabled": True,
+        "autoAllowBashIfSandboxed": True,
+        "allowUnsandboxedCommands": False,
+        "failIfUnavailable": True,
+    }
+}
 
 
-def run_command(command: list[str], timeout: int) -> tuple[int, str]:
+@dataclass(frozen=True)
+class Agent:
+    name: str
+    instructions_file: str
+    home_variable: str
+    home_default: str
+
+
+AGENTS = {
+    "codex": Agent("codex", "AGENTS.md", "CODEX_HOME", ".codex"),
+    "claude": Agent("claude", "CLAUDE.md", "CLAUDE_CONFIG_DIR", ".claude"),
+}
+
+
+def run_command(command: list[str], timeout: int, cwd: Path) -> tuple[int, str]:
     try:
-        done = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
+        done = subprocess.run(
+            command, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False
+        )
+    except FileNotFoundError as missing:
+        raise ValueError(f"`{command[0]}` is not installed or not on PATH") from missing
     except subprocess.TimeoutExpired as expired:
         stdout = expired.stdout.decode() if isinstance(expired.stdout, bytes) else expired.stdout
         return 124, stdout or ""
@@ -35,8 +67,8 @@ def run_command(command: list[str], timeout: int) -> tuple[int, str]:
 
 
 def plan(*, repo: Path, tasks: list[str], runs: int, agent: str) -> dict:
-    if agent != "codex":
-        raise ValueError("Trials run Codex (`codex exec`); no other agent CLI is supported yet")
+    if agent not in AGENTS:
+        raise ValueError(f"Trials run {' or '.join(sorted(AGENTS))}; {agent!r} is not supported")
     if not 1 <= runs <= MAX_RUNS:
         raise ValueError(f"Runs per arm and task must be between 1 and {MAX_RUNS}")
     if not 1 <= len(tasks) <= MAX_TASKS or not all(task.strip() for task in tasks):
@@ -51,31 +83,33 @@ def plan(*, repo: Path, tasks: list[str], runs: int, agent: str) -> dict:
         raise ValueError("The trial repository must be a git repository")
     return {
         "agent": agent,
+        "instructions_file": AGENTS[agent].instructions_file,
         "repo": str(repo),
         "tasks": tasks,
         "runs_per_arm_and_task": runs,
         "agent_runs": 2 * runs * len(tasks),
         "spends_model_usage": True,
-        "next_step": "Pass --confirm-spend to run. Each agent run uses your Codex account.",
+        "next_step": f"Pass --confirm-spend to run. Each agent run uses your {agent} account.",
     }
 
 
-def _events(stdout: str) -> tuple[str | None, dict]:
-    thread, usage = None, {}
+def _events(stdout: str) -> list[dict]:
+    events = []
     for line in stdout.splitlines():
         try:
             event = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(event, dict):
-            continue
-        if event.get("type") == "thread.started":
-            thread = event.get("thread_id")
-        elif event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
-            for key, value in event["usage"].items():
-                if isinstance(value, int):
-                    usage[key] = usage.get(key, 0) + value
-    return thread, usage
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+def _add_usage(total: dict, usage) -> None:
+    if isinstance(usage, dict):
+        for key, value in usage.items():
+            if isinstance(value, int) and not isinstance(value, bool):
+                total[key] = total.get(key, 0) + value
 
 
 def run_trial(
@@ -90,19 +124,20 @@ def run_trial(
     timeout: int = 1200,
     improvement_id: str | None = None,
     runner: Runner = run_command,
-    codex_home: Path | None = None,
+    agent_home: Path | None = None,
 ) -> dict:
     """Run every task `runs` times per arm, alternating arms, and compare the two."""
     planned = plan(repo=repo, tasks=tasks, runs=runs, agent=agent)
+    spec = AGENTS[agent]
     fingerprint = log.improvement_fingerprint(improvement_id) if improvement_id else None
-    home = codex_home or Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    home = agent_home or Path(os.environ.get(spec.home_variable) or Path.home() / spec.home_default)
     instructions = {"baseline": baseline, "candidate": candidate}
     results: dict[str, list[dict]] = {arm: [] for arm in ARMS}
     for _ in range(runs):
         for task in tasks:
             for arm in ARMS:
                 results[arm].append(
-                    _one_run(log, repo, task, instructions[arm], timeout, runner, home, fingerprint)
+                    _one_run(log, spec, repo, task, instructions[arm], timeout, runner, home)
                 )
     arms = {arm: _summary(log, results[arm], fingerprint) for arm in ARMS}
     report = {"plan": planned, "arms": arms, "verdict": _verdict(arms)}
@@ -111,7 +146,7 @@ def run_trial(
     return report
 
 
-def _one_run(log, repo, task, instructions, timeout, runner, home, fingerprint) -> dict:
+def _one_run(log, spec: Agent, repo, task, instructions, timeout, runner, home) -> dict:
     with tempfile.TemporaryDirectory(prefix="agent-me-trial-") as scratch:
         work = Path(scratch) / "work"
         subprocess.run(
@@ -119,14 +154,38 @@ def _one_run(log, repo, task, instructions, timeout, runner, home, fingerprint) 
             check=True,
             capture_output=True,
         )
-        (work / "AGENTS.md").write_text(instructions, encoding="utf-8")
-        command = ["codex", "exec", "--json", "--sandbox", "workspace-write", "-C", str(work), task]
-        code, stdout = runner(command, timeout)
-    thread, usage = _events(stdout)
-    found = sorted((home / "sessions").rglob(f"rollout-*{thread}.jsonl")) if thread else []
+        (work / spec.instructions_file).write_text(instructions, encoding="utf-8")
+        if spec.name == "codex":
+            command = ["codex", "exec", "--json", "--sandbox", "workspace-write"]
+            command += ["-C", str(work), task]
+        else:
+            session = str(uuid.uuid4())
+            command = ["claude", "-p", task, "--output-format", "stream-json", "--verbose"]
+            command += ["--session-id", session, "--permission-mode", "acceptEdits"]
+            command += ["--settings", json.dumps(CLAUDE_SETTINGS)]
+            # Leave the person's MCP servers out of both arms.
+            command += ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
+        code, stdout = runner(command, timeout, work)
+    events = _events(stdout)
+    usage: dict[str, int] = {}
+    if spec.name == "codex":
+        thread = next(
+            (e.get("thread_id") for e in events if e.get("type") == "thread.started"), None
+        )
+        for event in events:
+            if event.get("type") == "turn.completed":
+                _add_usage(usage, event.get("usage"))
+        pattern = f"sessions/**/rollout-*{thread}.jsonl" if thread else None
+    else:
+        for event in events:
+            if event.get("type") == "result":
+                _add_usage(usage, event.get("usage"))
+        pattern = f"projects/*/{session}.jsonl"
+    found = sorted(home.glob(pattern)) if pattern else []
     if not found:
         return {"exit_code": code, "session_id": None, "usage": usage}
-    imported = log.ingest_codex(found[-1], kind="trial")
+    reader = log.ingest_codex if spec.name == "codex" else log.ingest_claude
+    imported = reader(found[-1], kind="trial")
     return {"exit_code": code, "session_id": imported["session_id"], "usage": usage}
 
 
@@ -135,8 +194,7 @@ def _summary(log, runs: list[dict], fingerprint: str | None) -> dict:
     counts = log.trial_counts(sessions, fingerprint)
     usage: dict[str, int] = {}
     for run in runs:
-        for key, value in run["usage"].items():
-            usage[key] = usage.get(key, 0) + value
+        _add_usage(usage, run["usage"])
     return {
         "runs": len(runs),
         "runs_with_session": len(sessions),
