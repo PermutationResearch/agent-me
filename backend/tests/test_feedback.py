@@ -760,6 +760,108 @@ def test_claude_sessions_are_versioned_by_their_instruction_files(tmp_path):
     )
 
 
+def codex_rollout(path, rows):
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return path
+
+
+def codex_item(payload):
+    return {"type": "response_item", "payload": payload}
+
+
+def codex_user(text):
+    return codex_item(
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
+    )
+
+
+def test_codex_session_records_each_shell_command_with_its_exit_code(tmp_path):
+    chunk = '{{"chunk_id":"a1","wall_time_seconds":0.1,"exit_code":{code},"output":"{out}"}}'
+    rows = [
+        {"type": "session_meta", "payload": {"id": "cx-1", "cli_version": "0.163.0"}},
+        {"type": "turn_context", "payload": {"model": "gpt-fixture"}},
+        codex_user(
+            "# AGENTS.md instructions for /home/me/repo\n\n<INSTRUCTIONS>\nRun the tests."
+            "\n</INSTRUCTIONS>"
+        ),
+        codex_user("<environment_context>\n  <cwd>/home/me/repo</cwd>\n</environment_context>"),
+        codex_user("list the build output"),
+        # One code-mode script running two shell commands.
+        codex_item(
+            {
+                "type": "custom_tool_call",
+                "call_id": "c1",
+                "name": "exec",
+                "input": (
+                    'text(await tools.exec_command({cmd:"pwd"}));\n'
+                    'text(await tools.exec_command({cmd:"ls build"}));'
+                ),
+            }
+        ),
+        codex_item(
+            {
+                "type": "custom_tool_call_output",
+                "call_id": "c1",
+                "output": [
+                    {"type": "input_text", "text": "Script completed\nOutput:\n"},
+                    {
+                        "type": "input_text",
+                        "text": chunk.format(code=0, out="/home/me/repo")
+                        + "\n"
+                        + chunk.format(code=2, out="ls: build: No such file or directory"),
+                    },
+                ],
+            }
+        ),
+        codex_user("ugh this is wrong"),
+        # A script that threw before any command finished.
+        codex_item(
+            {
+                "type": "custom_tool_call",
+                "call_id": "c2",
+                "name": "exec",
+                "input": "throw new Error('bad')",
+            }
+        ),
+        codex_item(
+            {
+                "type": "custom_tool_call_output",
+                "call_id": "c2",
+                "output": "Script failed\nError: bad",
+            }
+        ),
+        # The older function-call shell tool.
+        codex_item(
+            {
+                "type": "function_call",
+                "call_id": "c3",
+                "name": "exec_command",
+                "arguments": json.dumps({"cmd": "cargo build"}),
+            }
+        ),
+        codex_item(
+            {
+                "type": "function_call_output",
+                "call_id": "c3",
+                "output": "cargo: command not found\nProcess exited with code 127",
+            }
+        ),
+    ]
+    recorder = log(tmp_path / "data")
+    imported = recorder.ingest_codex(codex_rollout(tmp_path / "rollout.jsonl", rows))
+    assert (imported["calls"], imported["errors"]) == (4, 3), imported
+    assert imported["frustration_lines"] == 1, imported
+    calls = {call["command_head"]: call for call in recorder.calls()}
+    assert calls["pwd"]["exit_code"] == 0, calls
+    assert calls["ls"]["exit_code"] == 2, calls
+    assert calls["cargo build"]["exit_code"] == 127, calls
+    [row] = recorder.metrics()
+    assert row["harness_version"] == "codex 0.163.0", row
+    [version] = recorder.versions()
+    assert "Run the tests." in recorder.version_text(version["prompt_version"]), version
+    assert recorder.ingest_codex(tmp_path / "rollout.jsonl")["ingested"] is False
+
+
 def test_agency_execution_is_recorded_without_note_text_and_purge_deletes_it(tmp_path):
     database = Store(str(tmp_path))
     service = Agency(database)

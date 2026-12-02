@@ -1709,17 +1709,28 @@ class FeedbackLog:
 
     def ingest_claude(self, path: Path) -> dict:
         """Import one finished Claude Code session file. A session already imported is skipped."""
-        from .claude import ToolCall, read_session, session_info
+        from . import claude
 
-        info = session_info(path)
-        session_id = "cc_" + hashlib.sha256(info.session_id.encode()).hexdigest()[:16]
+        return self._ingest_session(path, claude, prefix="cc_", agent="claude-code")
+
+    def ingest_codex(self, path: Path) -> dict:
+        """Import one finished Codex rollout file. A session already imported is skipped."""
+        from . import codex
+
+        return self._ingest_session(path, codex, prefix="cx_", agent="codex")
+
+    def _ingest_session(self, path: Path, reader, *, prefix: str, agent: str) -> dict:
+        from .claude import ToolCall
+
+        info = reader.session_info(path)
+        session_id = prefix + hashlib.sha256(info.session_id.encode()).hexdigest()[:16]
         with self._connect() as db:
             if db.execute("SELECT 1 FROM sessions WHERE session_id=?", (session_id,)).fetchone():
                 return {"ingested": False, "session_id": session_id, "reason": "already imported"}
-        # The prompt version is the instruction files Claude Code loaded (CLAUDE.md, AGENTS.md),
+        # The prompt version is the instruction files the agent loaded (CLAUDE.md, AGENTS.md),
         # redacted, so metrics compare your instruction edits. Without them, it falls back to
-        # the Claude Code version.
-        harness = f"claude-code {info.version}"
+        # the agent's version.
+        harness = f"{agent} {info.version}"
         text = self.redactor.redact(info.instructions)[0] if info.instructions else harness
         self.start_session(
             kind="trace",
@@ -1729,7 +1740,7 @@ class FeedbackLog:
             harness_version=harness,
         )
         calls = errors = frustrations = 0
-        for item in read_session(path):
+        for item in reader.read_session(path):
             if isinstance(item, ToolCall):
                 recorded = self.record_call(
                     session_id,

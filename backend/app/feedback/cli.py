@@ -90,6 +90,8 @@ def add_feedback_parser(commands) -> None:
     ingest.add_argument("file", type=Path)
     claude = sub.add_parser("ingest-claude")
     claude.add_argument("paths", type=Path, nargs="+")
+    codex = sub.add_parser("ingest-codex")
+    codex.add_argument("paths", type=Path, nargs="+")
 
 
 def _interview_flags(parser) -> None:
@@ -224,26 +226,26 @@ def dispatch(args):
     if command == "versions":
         return {"prompt": log.version_text(args.show)} if args.show else log.versions()
     if command == "ingest-claude":
-        return [log.ingest_claude(path) for path in claude_session_files(args.paths)]
+        return [log.ingest_claude(path) for path in session_files(args.paths)]
+    if command == "ingest-codex":
+        # Codex files rollouts under year/month/day folders.
+        return [log.ingest_codex(path) for path in session_files(args.paths, recursive=True)]
     raise ValueError("Unknown feedback command")
 
 
-def claude_session_files(paths: list[Path]) -> list[Path]:
-    """Expand each path: a .jsonl file as is, a directory to the .jsonl files directly in it."""
+def session_files(paths: list[Path], *, recursive: bool = False) -> list[Path]:
+    """Expand each path: a .jsonl file as is, a directory to the .jsonl files in it."""
     files = []
     for path in paths:
         if path.is_symlink():
             raise ValueError(f"Session path must not be a symbolic link: {path}")
         if path.is_dir():
+            found = path.rglob("*.jsonl") if recursive else path.glob("*.jsonl")
             files.extend(
-                sorted(
-                    child
-                    for child in path.glob("*.jsonl")
-                    if child.is_file() and not child.is_symlink()
-                )
+                sorted(child for child in found if child.is_file() and not child.is_symlink())
             )
         elif path.is_file() and path.suffix == ".jsonl":
             files.append(path)
         else:
-            raise ValueError(f"Not a Claude Code session file or folder: {path}")
+            raise ValueError(f"Not a session file or folder: {path}")
     return files
