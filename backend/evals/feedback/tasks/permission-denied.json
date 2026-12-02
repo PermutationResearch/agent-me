@@ -1,0 +1,8 @@
+{
+  "name": "permission-denied",
+  "prompt": "Run the project script that the harness is allowed to execute.",
+  "check": {"exit_code": 0, "stdout_contains": "executed"},
+  "failing": {"exit_code": 126, "stdout": "", "stderr": "Permission denied"},
+  "solution": {"exit_code": 0, "stdout": "executed", "stderr": ""},
+  "flaky": false
+}

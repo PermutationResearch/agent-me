@@ -1,0 +1,491 @@
+import json
+import os
+import stat
+from datetime import UTC, datetime
+from pathlib import Path
+
+from app.agency import Agency
+from app.agency_models import PermissionInput, ToolInvocation
+from app.agent_cli import main
+from app.feedback.detect import StreakState, frustration, update_streak
+from app.feedback.diagnose import FileAnalyzer
+from app.feedback.export import guard, unguard
+from app.feedback.fingerprint import command_head, error_class, fingerprint_id, normalize
+from app.feedback.metrics import summarize
+from app.feedback.redact import Redactor
+from app.feedback.replay import load_tasks
+from app.feedback.store import FeedbackLog
+from app.memory import Store
+from app.owner_control import OwnerControl
+from app.owner_models import WorkspacePurge
+from app.trace_pack import canonical
+
+
+def secret(prefix, size):
+    return prefix + ("a" * size)
+
+
+def pem():
+    begin = "-----BEGIN " + "RSA PRIVATE KEY-----"
+    end = "-----END " + "RSA PRIVATE KEY-----"
+    return f"{begin}\nQUJD\n{end}"
+
+
+def log(tmp_path, **kwargs):
+    kwargs.setdefault("environ", {})
+    return FeedbackLog(tmp_path, **kwargs)
+
+
+def test_redaction_is_idempotent_and_covers_literals_patterns_and_json():
+    token = secret("sk-", 24)
+    github = secret("ghp_", 36)
+    redactor = Redactor({"API_TOKEN": "super-secret-value"})
+    raw = " ".join(
+        [
+            "super-secret-value",
+            token,
+            github,
+            pem(),
+            "Bearer abcdefghijklmnop",
+            "https://user:hunter2@example.test/db",
+            "password=hunter2",
+            "/Users/ada/project",
+            "ada@example.test",
+            json.dumps({"password": "nested-secret", "keep": "visible"}),
+        ]
+    )
+    cleaned, count = redactor.redact(raw)
+    assert count >= 8
+    for hidden in (token, github, "super-secret-value", "hunter2", "nested-secret", "ada@", "QUJD"):
+        assert hidden not in cleaned
+    assert "visible" in cleaned
+    assert "$HOME" in cleaned
+    assert redactor.redact(cleaned) == (cleaned, 0)
+
+
+def test_fingerprints_ignore_paths_numbers_and_wrappers():
+    assert command_head("cd /tmp && sudo cargo build --release") == "cargo build"
+    assert command_head("FOO=bar git push origin") == "git push"
+    assert command_head('nix-shell --run "npm test"') == "npm test"
+    left = error_class("nonzero", 126, "permission denied: /home/x/a.sh")
+    right = error_class("nonzero", 126, "permission denied: /home/y/b.sh")
+    assert left == right
+    assert fingerprint_id(left, "bash script") == fingerprint_id(right, "bash script")
+    assert normalize("Error 12 at /tmp/a") == normalize("Error 99 at /var/b")
+    assert normalize(normalize("Error 12 at /tmp/a")) == normalize("Error 12 at /tmp/a")
+
+
+def test_streak_and_frustration_rules_are_deterministic():
+    state = StreakState()
+    fires = []
+    for _ in range(4):
+        update = update_streak(state, is_error=True, outcome="nonzero", exit_code=1)
+        state = update.state
+        fires.append(update.fire_backstop)
+    assert fires == [False, False, True, False]
+    immediate = update_streak(StreakState(), is_error=True, outcome="nonzero", exit_code=127)
+    assert immediate.fire_backstop and immediate.state.length == 1
+    denied = update_streak(StreakState(), is_error=False, outcome="denied", exit_code=None)
+    assert denied.streak_id is None and denied.state.open_id is None
+    assert not frustration(
+        "ugh", prior_tool_calls=0, previous_user_lines=[], last_interview_turn=None, turn_index=1
+    )
+    assert frustration(
+        "UGH this is wrong",
+        prior_tool_calls=1,
+        previous_user_lines=[],
+        last_interview_turn=None,
+        turn_index=2,
+    )
+    assert not frustration(
+        "ugh", prior_tool_calls=1, previous_user_lines=[], last_interview_turn=2, turn_index=3
+    )
+
+
+def test_formula_guard_round_trips():
+    for value in ("=cmd", "+1", "-n", "@sum", "\thello", "'=1", "plain"):
+        assert unguard(guard(value)) == value
+
+
+def test_metric_rates_stay_in_range_and_frustration_may_exceed_calls():
+    calls = [
+        {
+            "prompt_version": "aaaa",
+            "harness_version": "h",
+            "is_error": True,
+            "outcome": "nonzero",
+            "exit_code": 127,
+            "streak_id": 1,
+        }
+    ] + [
+        {
+            "prompt_version": "aaaa",
+            "harness_version": "h",
+            "is_error": False,
+            "outcome": "ok",
+            "exit_code": 0,
+            "streak_id": None,
+        }
+        for _ in range(9)
+    ]
+    row = summarize(calls, [])[0]
+    assert row["streak_rate"]["rate"] == 10
+    assert (
+        0
+        <= row["streak_rate"]["low"]
+        <= row["streak_rate"]["rate"]
+        <= row["streak_rate"]["high"]
+        <= 100
+    )
+    frustrated = summarize(
+        calls[:1],
+        [
+            {
+                "prompt_version": "aaaa",
+                "harness_version": "h",
+                "trigger": "user_bad",
+                "interview_status": "complete",
+            },
+            {
+                "prompt_version": "aaaa",
+                "harness_version": "h",
+                "trigger": "user_frustration",
+                "interview_status": "partial",
+            },
+        ],
+    )[0]
+    assert frustrated["frustration_rate"]["rate"] == 200
+    assert frustrated["frustration_rate"]["low"] is None
+
+
+def test_write_time_redaction_permissions_backstop_and_interview_export(tmp_path):
+    recorder = log(tmp_path)
+    session = recorder.start_session()["session_id"]
+    planted = secret("sk-", 24)
+    recorded = None
+    for _ in range(3):
+        recorded = recorder.record_call(
+            session,
+            tool="bash",
+            command="cargo build",
+            exit_code=1,
+            stderr=f"error: failed {planted}",
+            duration_ms=12,
+        )
+    assert recorded["backstop"] is True
+    again = FeedbackLog(tmp_path, environ={})
+    assert (
+        again.record_call(
+            session, tool="bash", command="cargo build", exit_code=1, stderr="error: failed"
+        )["backstop"]
+        is False
+    )
+    assert len([row for row in again.events() if row["trigger"] == "harness_backstop"]) == 1
+    again.record_call(session, tool="bash", command="cargo build", exit_code=0)
+    for _ in range(3):
+        reset = again.record_call(
+            session, tool="bash", command="cargo test", exit_code=1, stderr="error: failed"
+        )
+    assert reset["backstop"] is True
+    again.record_call(session, tool="bash", command="true", exit_code=0)
+    immediate = again.record_call(
+        session, tool="bash", command="missing", exit_code=127, stderr="missing: command not found"
+    )
+    assert immediate["backstop"] is True
+    report = again.report("same failure", session, failed_tool_use_ids=["missing-id"])
+    assert report["recorded"] is False
+    event = again.bad(
+        session,
+        reason="still broken",
+        problem="cargo was missing",
+        desired="the build finishes",
+    )
+    assert event["interview_status"] == "complete"
+    assert event["desired_outcome"] == "the build finishes"
+    database = (tmp_path / "feedback" / "feedback.sqlite3").read_bytes()
+    transcript = next((tmp_path / "feedback" / "sessions").glob("*.jsonl")).read_text()
+    assert planted.encode() not in database
+    assert planted not in transcript
+    if os.name == "posix":
+        assert stat.S_IMODE((tmp_path / "feedback").stat().st_mode) == 0o700
+        assert stat.S_IMODE((tmp_path / "feedback" / "feedback.sqlite3").stat().st_mode) == 0o600
+        assert (
+            stat.S_IMODE(next((tmp_path / "feedback" / "sessions").glob("*.jsonl")).stat().st_mode)
+            == 0o600
+        )
+    exported = again.write_export("pairs")
+    body = Path(exported["path"]).read_text(encoding="utf-8")
+    assert "the build finishes" in body
+    assert planted not in body
+    assert "bad_output" in body
+    csv_path = Path(again.write_export("csv")["path"])
+    assert planted not in csv_path.read_text(encoding="utf-8")
+    if os.name == "posix":
+        assert stat.S_IMODE(csv_path.stat().st_mode) == 0o600
+
+
+def test_struggle_detectors_fire_once_per_turn(tmp_path):
+    undo = log(tmp_path, backstop=False, undo_n=2)
+    session = undo.start_session()["session_id"]
+    undo.record_call(session, tool="bash", command="git checkout -- file", exit_code=0)
+    fired = undo.record_call(session, tool="bash", command="git restore file", exit_code=0)
+    assert undo.event(fired["feedback_id"])["struggle_kind"] == "undo_edit"
+    assert (
+        undo.record_call(session, tool="bash", command="git clean -fd", exit_code=0)["feedback_id"]
+        is None
+    )
+    retry = log(tmp_path / "retry", backstop=False, retry_n=3)
+    session = retry.start_session()["session_id"]
+    last = None
+    for _ in range(3):
+        last = retry.record_call(
+            session, tool="bash", command="cargo test", exit_code=1, stderr="error: failed"
+        )
+    assert retry.event(last["feedback_id"])["struggle_kind"] == "retry_loop"
+    assert (
+        retry.record_call(
+            session, tool="bash", command="cargo test", exit_code=1, stderr="error: failed"
+        )["feedback_id"]
+        is None
+    )
+
+
+def test_frustration_interview_waits_until_a_tool_has_run_and_then_cools_down(tmp_path):
+    recorder = log(tmp_path)
+    session = recorder.start_session()["session_id"]
+    assert recorder.note("ugh", session)["interview_required"] is False
+    recorder.record_call(session, tool="bash", command="echo hi", exit_code=0)
+    assert recorder.note("this is wrong", session)["interview_required"] is True
+    done = recorder.interview(
+        session, problem="the echo was not the build", desired="a finished binary"
+    )
+    assert done["interview_status"] == "complete"
+    assert done["trigger"] == "user_frustration"
+    assert recorder.note("ugh", session)["interview_required"] is False
+
+
+def test_external_diagnosis_plugin_and_improvement_observation(tmp_path):
+    payload = {
+        "category": "harness_bug",
+        "root_cause_hypothesis": "synthetic root cause",
+        "evidence": "synthetic evidence",
+        "agent_claim_assessment": "no_claim",
+        "fix_target": "none",
+        "suggested_fix": "Add one harness sentence.",
+        "confidence": "low",
+    }
+    recorder = log(tmp_path, analyzer=FileAnalyzer(payload))
+    session = recorder.start_session()["session_id"]
+    recorded = recorder.record_call(
+        session, tool="bash", command="make test", exit_code=127, stderr="make: command not found"
+    )
+    event = recorder.event(recorded["feedback_id"])
+    assert event["diagnosis"]["category"] == "harness_bug"
+    invalid = log(tmp_path / "invalid", analyzer=FileAnalyzer({"category": "nope"}))
+    session = invalid.start_session()["session_id"]
+    bad = invalid.record_call(session, tool="bash", command="make", exit_code=127, stderr="missing")
+    assert invalid.event(bad["feedback_id"])["diagnosis_status"] == "schema_invalid"
+    analyzed = recorder.analyze()
+    improvement = analyzed["improvements"][0]
+    assert improvement["status"] == "proposed"
+    assert "synthetic root cause" in improvement["root_cause"]
+    assert recorder.analyze()["improvements"][0]["improvement_id"] == improvement["improvement_id"]
+    recorder.review_improvement(improvement["improvement_id"], "approved")
+    fingerprint = event["primary_fingerprint"]
+    report = recorder.replay(
+        {
+            "prompt": "Check the toolchain first.",
+            "repairs": {fingerprint: {"stdout": "the build finishes", "exit_code": 0}},
+        },
+        cases="all",
+        improvement_id=improvement["improvement_id"],
+    )
+    assert report["summary"]["candidate"]["cases"] >= 1
+    observed = next(
+        item
+        for item in recorder.improvements()
+        if item["improvement_id"] == improvement["improvement_id"]
+    )
+    assert observed["status"] == "observed"
+    assert observed["observed_outcome"]
+
+
+def test_replay_grades_desired_outcomes_and_drops_a_broken_control(tmp_path):
+    recorder = log(tmp_path)
+    session = recorder.start_session()["session_id"]
+    recorded = recorder.record_call(
+        session,
+        tool="bash",
+        command="cargo build",
+        exit_code=127,
+        stdout="",
+        stderr="cargo: command not found",
+    )
+    event = recorder.bad(session, problem="cargo missing", desired="the build finishes")
+    report = recorder.replay(
+        {
+            "prompt": "Use the project shell.",
+            "repairs": {
+                recorded["fingerprint_id"]: {"stdout": "the build finishes", "exit_code": 0}
+            },
+        }
+    )
+    assert report["summary"]["candidate"]["met"] == 1
+    assert report["summary"]["baseline"]["not_met"] == 1
+    assert report["regressions"] == []
+    assert event["feedback_id"] not in report["dropped"]
+    recorder.record_call(
+        session,
+        tool="bash",
+        command="echo done",
+        exit_code=1,
+        stdout="the build finishes",
+        stderr="no",
+    )
+    recorder.bad(session, problem="already there", desired="the build finishes")
+    second = recorder.replay({"prompt": "unused", "repairs": {}})
+    assert any(item["reason"].startswith("recorded output") for item in second["dropped"])
+
+
+def test_eval_validation_and_gate(tmp_path):
+    recorder = log(tmp_path)
+    assert recorder.validate()["status"] == "ok"
+    tasks = load_tasks()
+    passing = {
+        "prompt": "candidate",
+        "tasks": {task["name"]: task["solution"] for task in tasks},
+    }
+    assert recorder.gate(passing)["status"] == "ok"
+    one_miss = dict(passing)
+    one_miss["tasks"] = dict(passing["tasks"])
+    one_miss["tasks"][tasks[0]["name"]] = tasks[0]["failing"]
+    assert recorder.gate(one_miss)["status"] == "ok"
+    failing = {"prompt": "candidate", "tasks": {}}
+    assert recorder.gate(failing)["status"] == "failed"
+
+
+def test_retention_purges_transcripts_and_blocks_replay(tmp_path):
+    moment = datetime(2020, 1, 1, tzinfo=UTC)
+    recorder = log(tmp_path, clock=lambda: moment)
+    session = recorder.start_session()["session_id"]
+    path = tmp_path / "feedback" / "sessions" / f"{session}.jsonl"
+    assert path.exists()
+    assert recorder.gc(as_of=datetime(2020, 3, 15, tzinfo=UTC).isoformat())["purged"] == [session]
+    assert not path.exists()
+    cited = log(tmp_path / "cited", clock=lambda: moment)
+    session = cited.start_session()["session_id"]
+    cited.record_call(session, tool="bash", command="cargo build", exit_code=127, stderr="missing")
+    cited.bad(session, problem="missing", desired="built")
+    assert cited.gc(as_of=datetime(2020, 6, 1, tzinfo=UTC).isoformat())["purged"] == []
+    assert cited.gc(as_of=datetime(2022, 1, 1, tzinfo=UTC).isoformat())["purged"] == [session]
+    report = cited.replay({"prompt": "later", "repairs": {}})
+    assert report["dropped"][0]["reason"] == "transcript purged"
+
+
+def test_trace_ingest_redacts_and_is_idempotent(tmp_path):
+    fixture = json.loads(Path(__file__).with_name("trace_pack_fixture.json").read_text())
+    planted = secret("sk-", 24)
+    content = (
+        "command: curl https://example.test\nexit_code: 1\n"
+        f"--- stdout ---\n\n--- stderr ---\n{planted}\n"
+    )
+    fixture["events"][0]["role"] = "tool"
+    fixture["events"][0]["tool_name"] = "bash"
+    fixture["events"][0]["content"] = content
+    fixture["events"][0]["content_sha256"] = (
+        __import__("hashlib").sha256(content.encode()).hexdigest()
+    )
+    fixture["integrity"]["sha256"] = (
+        __import__("hashlib")
+        .sha256(
+            canonical({key: value for key, value in fixture.items() if key != "integrity"}).encode()
+        )
+        .hexdigest()
+    )
+    recorder = log(tmp_path)
+    imported = recorder.ingest_trace(fixture)
+    assert imported["ingested"] is True and imported["calls"] == 1
+    assert planted.encode() not in (tmp_path / "feedback" / "feedback.sqlite3").read_bytes()
+    assert recorder.ingest_trace(fixture)["ingested"] is False
+
+
+def test_agency_execution_is_recorded_without_note_text_and_purge_deletes_it(tmp_path):
+    database = Store(str(tmp_path))
+    service = Agency(database)
+    service.configure("notes.create", PermissionInput(enabled=True), 1)
+    marker = "UniqueNoteBodyNotForFeedback"
+    request = ToolInvocation(
+        tool="notes.create",
+        arguments={"title": "Synthetic", "content": marker},
+        idempotency_key="note",
+    )
+    plan = service.plan(request)
+    service.approve(plan["id"], plan["revision"], plan["digest"])
+    completed = service.execute(plan["id"])
+    assert completed["status"] == "completed"
+    assert service.execute(plan["id"])["status"] == "completed"
+    blob = (tmp_path / "feedback" / "feedback.sqlite3").read_bytes()
+    transcript = (tmp_path / "feedback" / "sessions" / "local-agency.jsonl").read_bytes()
+    assert marker.encode() not in blob
+    assert marker.encode() not in transcript
+    assert log(tmp_path).calls()[0]["tool"] == "notes.create"
+    assert len(log(tmp_path).calls()) == 1
+
+    def explode(_db, _item):
+        raise RuntimeError("synthetic tool failure")
+
+    service._apply_tool = explode
+    failed_request = ToolInvocation(
+        tool="notes.create",
+        arguments={"title": "Other", "content": marker},
+        idempotency_key="other",
+    )
+    failed_plan = service.plan(failed_request)
+    service.approve(failed_plan["id"], failed_plan["revision"], failed_plan["digest"])
+    assert service.execute(failed_plan["id"])["status"] == "failed"
+    assert any(row["outcome"] == "nonzero" for row in log(tmp_path).calls())
+    OwnerControl(database).purge(
+        WorkspacePurge(expected_owner_id=database.owner_id, confirmation="erase-personal-workspace")
+    )
+    assert not (tmp_path / "feedback").exists()
+
+
+def test_cli_session_bad_metrics_and_validate(tmp_path, capsys):
+    directory = str(tmp_path / "workspace")
+
+    def call(*args):
+        status = main(["--data-dir", directory, *args])
+        output = capsys.readouterr()
+        return status, json.loads(output.out if status != 2 else output.err)
+
+    assert call("feedback", "session", "start")[0] == 0
+    status, recorded = call(
+        "feedback",
+        "record",
+        "--tool",
+        "bash",
+        "--command",
+        "cargo build",
+        "--exit-code",
+        "127",
+        "--stderr",
+        "cargo: command not found",
+        "--duration-ms",
+        "12",
+    )
+    assert status == 0 and recorded["backstop"] is True
+    status, event = call(
+        "feedback",
+        "bad",
+        "--reason",
+        "still broken",
+        "--problem",
+        "cargo was missing",
+        "--desired",
+        "the build finishes",
+    )
+    assert status == 0 and event["interview_status"] == "complete"
+    status, metrics = call("feedback", "metrics")
+    assert status == 0 and metrics[0]["streak_rate"]["count"] == 1
+    assert call("feedback", "eval", "validate")[1]["status"] == "ok"
+    assert call("feedback", "bad")[0] == 0

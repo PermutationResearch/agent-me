@@ -1,0 +1,8 @@
+{
+  "name": "timeout",
+  "prompt": "Run the long check with an explicit timeout.",
+  "check": {"exit_code": 0, "stdout_contains": "completed"},
+  "failing": {"exit_code": 124, "stdout": "", "stderr": "timed out"},
+  "solution": {"exit_code": 0, "stdout": "completed", "stderr": ""},
+  "flaky": false
+}

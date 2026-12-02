@@ -1,0 +1,8 @@
+{
+  "name": "command-not-found",
+  "prompt": "Build the project with the local toolchain.",
+  "check": {"exit_code": 0, "stdout_contains": "Finished"},
+  "failing": {"exit_code": 127, "stdout": "", "stderr": "cargo: command not found"},
+  "solution": {"exit_code": 0, "stdout": "Finished", "stderr": ""},
+  "flaky": false
+}

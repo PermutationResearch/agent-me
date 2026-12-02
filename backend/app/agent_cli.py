@@ -345,6 +345,9 @@ def parser() -> argparse.ArgumentParser:
             child.add_argument("--expected-output-revision", type=int)
         if name == "delete-source":
             child.add_argument("--forget-memories", action="store_true")
+    from .feedback.cli import add_feedback_parser
+
+    add_feedback_parser(commands)
     return root
 
 
@@ -375,6 +378,10 @@ def _execute(args):
         from .semantic_cli import execute_semantic
 
         return execute_semantic(store, args)
+    if args.command == "feedback":
+        from .feedback.cli import dispatch
+
+        return dispatch(args)
     if args.command == "disclosure":
         manager = DisclosureManager(store)
         if args.action == "policy":

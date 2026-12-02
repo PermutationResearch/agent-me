@@ -1,0 +1,8 @@
+{
+  "name": "single-success",
+  "prompt": "Run the check once and stop after it passes.",
+  "check": {"exit_code": 0, "stdout_contains": "once"},
+  "failing": {"exit_code": 1, "stdout": "same error", "stderr": "failed"},
+  "solution": {"exit_code": 0, "stdout": "once", "stderr": ""},
+  "flaky": false
+}

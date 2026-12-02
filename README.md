@@ -188,6 +188,10 @@ make evaluate-semantic # Validate authored semantic benchmark labels; no model c
 
 The default evaluator reports `COLLABORATION_EVAL 4/4 passed`. CI also runs backend tests, frontend lint/typecheck/tests/build, documentation validation, both workflow policies, and container smoke tests. See [Lesson 06](course/06-evaluation/README.md) and the [evaluation fixtures](course/fixtures/collaboration_cases.json).
 
+## Feedback log
+
+The private workspace can record tool and command outcomes as they happen: redacted transcripts, a SQLite failure log, frustration and `/bad`-style interviews, a failure-streak metric, and an offline replay/eval gate. Prompt edits stay proposed until you approve them. Details and the Mac commands are in [Feedback log](docs/FEEDBACK.md).
+
 ## Quick start
 
 ### Docker Compose

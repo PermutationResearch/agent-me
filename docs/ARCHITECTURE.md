@@ -120,6 +120,11 @@ provider calls. See [memory contracts](PERSONAL.md#typed-memory-contract--结构
 export, and deletion semantics. This is not yet entity resolution, semantic memory extraction,
 or automatic ingestion of ordinary conversation.
 
+Approved local tool executions also append a redacted outcome to the workspace
+[feedback log](FEEDBACK.md). That log is a separate SQLite file and JSONL transcript
+under the private data directory. It does not replace personal memory, and a workspace
+purge deletes it with the rest of the owner's private state.
+
 
 ## Controlled learning and local owner CLI
 
