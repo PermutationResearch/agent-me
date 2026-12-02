@@ -1,8 +1,11 @@
 import json
 import os
 import stat
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
+
+import pytest
 
 from app.agency import Agency
 from app.agency_models import PermissionInput, ToolInvocation
@@ -15,6 +18,8 @@ from app.feedback.metrics import summarize
 from app.feedback.redact import Redactor
 from app.feedback.replay import load_tasks
 from app.feedback.store import FeedbackLog
+from app.feedback.trial import plan as trial_plan
+from app.feedback.trial import run_trial
 from app.memory import Store
 from app.owner_control import OwnerControl
 from app.owner_models import WorkspacePurge
@@ -860,6 +865,90 @@ def test_codex_session_records_each_shell_command_with_its_exit_code(tmp_path):
     [version] = recorder.versions()
     assert "Run the tests." in recorder.version_text(version["prompt_version"]), version
     assert recorder.ingest_codex(tmp_path / "rollout.jsonl")["ingested"] is False
+
+
+def fake_codex(codex_home, seen):
+    """Stands in for `codex exec`: fails `cargo build` unless AGENTS.md mentions PATH."""
+
+    def run(command, timeout):
+        work = Path(command[command.index("-C") + 1])
+        seen.append(sorted(path.name for path in work.iterdir()))
+        instructions = (work / "AGENTS.md").read_text()
+        thread = f"thread-{len(seen)}"
+        ok = "PATH" in instructions
+        output = "Finished" if ok else "cargo: command not found\nProcess exited with code 127"
+        rows = [
+            {"type": "session_meta", "payload": {"id": thread, "cli_version": "0.1.0"}},
+            codex_user(
+                f"# AGENTS.md instructions for {work}\n\n<INSTRUCTIONS>\n"
+                f"{instructions}\n</INSTRUCTIONS>"
+            ),
+            codex_item(
+                {
+                    "type": "function_call",
+                    "call_id": "c",
+                    "name": "exec_command",
+                    "arguments": json.dumps({"cmd": "cargo build"}),
+                }
+            ),
+            codex_item({"type": "function_call_output", "call_id": "c", "output": output}),
+        ]
+        folder = codex_home / "sessions" / "2026" / "12" / "02"
+        folder.mkdir(parents=True, exist_ok=True)
+        codex_rollout(folder / f"rollout-2026-12-02T00-00-00-{thread}.jsonl", rows)
+        events = [
+            {"type": "thread.started", "thread_id": thread},
+            {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 2}},
+        ]
+        return 0, "".join(json.dumps(event) + "\n" for event in events)
+
+    return run
+
+
+def test_trial_reruns_the_agent_under_both_instruction_files_and_compares(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "Cargo.toml").write_text("[package]\n")
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "init"], check=True)
+    (repo / "secret.txt").write_text("not committed")
+    recorder = log(tmp_path / "data")
+    for _ in range(2):
+        session = recorder.start_session()["session_id"]
+        recorder.record_call(
+            session,
+            tool="Bash",
+            command="cargo build",
+            exit_code=127,
+            stderr="cargo: command not found",
+        )
+    [improvement] = recorder.analyze()["improvements"]
+    with pytest.raises(ValueError):
+        trial_plan(repo=repo, tasks=["build it"], runs=0, agent="codex")
+    seen = []
+    report = run_trial(
+        recorder,
+        repo=repo,
+        tasks=["build it"],
+        runs=5,
+        baseline="Build with cargo.",
+        candidate="Check that cargo is on PATH first.",
+        improvement_id=improvement["improvement_id"],
+        runner=fake_codex(tmp_path / "codex", seen),
+        codex_home=tmp_path / "codex",
+    )
+    assert len(seen) == 10 and all("secret.txt" not in names for names in seen), seen
+    base, cand = report["arms"]["baseline"], report["arms"]["candidate"]
+    assert (base["calls"], base["errors"], base["runs_with_fingerprint"]) == (5, 5, 5), base
+    assert (cand["calls"], cand["errors"], cand["runs_with_fingerprint"]) == (5, 0, 0), cand
+    assert base["usage"] == {"input_tokens": 50, "output_tokens": 10}, base
+    assert report["verdict"].startswith("The candidate had fewer"), report
+    [row] = recorder.metrics()
+    assert row["calls"] == 2, row
+    [observed] = recorder.improvements()
+    assert "fewer" in json.loads(observed["observed_outcome"])["trial"], observed
 
 
 def test_agency_execution_is_recorded_without_note_text_and_purge_deletes_it(tmp_path):

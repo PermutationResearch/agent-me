@@ -1406,6 +1406,54 @@ class FeedbackLog:
                 )
         return rows
 
+    def _observe(self, db, improvement_id: str, outcome: dict) -> None:
+        row = db.execute(
+            "SELECT * FROM improvements WHERE improvement_id=?", (improvement_id,)
+        ).fetchone()
+        if row is None:
+            raise ValueError("Improvement not found")
+        if row["status"] == "rejected":
+            raise ValueError("A rejected improvement does not receive an observation")
+        status = "observed" if row["status"] in {"approved", "observed"} else row["status"]
+        db.execute(
+            "UPDATE improvements SET observed_outcome=?, status=? WHERE improvement_id=?",
+            (json.dumps(outcome, ensure_ascii=False), status, improvement_id),
+        )
+
+    def observe_improvement(self, improvement_id: str, outcome: dict) -> None:
+        with self._connect() as db:
+            self._observe(db, improvement_id, outcome)
+
+    def improvement_fingerprint(self, improvement_id: str) -> str | None:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT fingerprint_id, status FROM improvements WHERE improvement_id=?",
+                (improvement_id,),
+            ).fetchone()
+        if row is None:
+            raise ValueError("Improvement not found")
+        if row["status"] == "rejected":
+            raise ValueError("A rejected improvement does not receive an observation")
+        return row["fingerprint_id"]
+
+    def trial_counts(self, session_ids: list[str], fingerprint: str | None) -> dict:
+        """Calls, failures and failure streaks in trial sessions, and where a fingerprint recurs."""
+        if not session_ids:
+            return {"calls": 0, "errors": 0, "streaks": 0, "fingerprint_sessions": 0}
+        marks = ",".join("?" for _ in session_ids)
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT COUNT(*) AS calls, COALESCE(SUM(is_error), 0) AS errors, "
+                "COUNT(DISTINCT CASE WHEN streak_id IS NOT NULL "
+                "THEN session_id || ':' || streak_id END) AS streaks, "
+                "COUNT(DISTINCT CASE WHEN fingerprint_id IS ? AND fingerprint_id IS NOT NULL "
+                "THEN session_id END) AS fingerprint_sessions "
+                "FROM tool_calls WHERE outcome NOT IN ('denied','trace') "
+                f"AND session_id IN ({marks})",
+                (fingerprint, *session_ids),
+            ).fetchone()
+        return dict(row)
+
     def versions(self) -> list[dict]:
         """Each prompt version with its instruction files and how many sessions used it."""
         with self._connect() as db:
@@ -1545,18 +1593,7 @@ class FeedbackLog:
                     ),
                 )
             if improvement_id:
-                row = db.execute(
-                    "SELECT * FROM improvements WHERE improvement_id=?", (improvement_id,)
-                ).fetchone()
-                if row is None:
-                    raise ValueError("Improvement not found")
-                if row["status"] == "rejected":
-                    raise ValueError("A rejected improvement does not receive an observation")
-                status = "observed" if row["status"] in {"approved", "observed"} else row["status"]
-                db.execute(
-                    "UPDATE improvements SET observed_outcome=?, status=? WHERE improvement_id=?",
-                    (json.dumps(report["summary"], ensure_ascii=False), status, improvement_id),
-                )
+                self._observe(db, improvement_id, report["summary"])
         report["run_id"] = run_id
         report["candidate_prompt_version"] = version
         return report
@@ -1713,13 +1750,15 @@ class FeedbackLog:
 
         return self._ingest_session(path, claude, prefix="cc_", agent="claude-code")
 
-    def ingest_codex(self, path: Path) -> dict:
+    def ingest_codex(self, path: Path, *, kind: str = "trace") -> dict:
         """Import one finished Codex rollout file. A session already imported is skipped."""
         from . import codex
 
-        return self._ingest_session(path, codex, prefix="cx_", agent="codex")
+        return self._ingest_session(path, codex, prefix="cx_", agent="codex", kind=kind)
 
-    def _ingest_session(self, path: Path, reader, *, prefix: str, agent: str) -> dict:
+    def _ingest_session(
+        self, path: Path, reader, *, prefix: str, agent: str, kind: str = "trace"
+    ) -> dict:
         from .claude import ToolCall
 
         info = reader.session_info(path)
@@ -1733,7 +1772,7 @@ class FeedbackLog:
         harness = f"{agent} {info.version}"
         text = self.redactor.redact(info.instructions)[0] if info.instructions else harness
         self.start_session(
-            kind="trace",
+            kind=kind,
             session_id=session_id,
             model=info.model,
             text=text,

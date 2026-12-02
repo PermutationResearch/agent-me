@@ -92,6 +92,15 @@ def add_feedback_parser(commands) -> None:
     claude.add_argument("paths", type=Path, nargs="+")
     codex = sub.add_parser("ingest-codex")
     codex.add_argument("paths", type=Path, nargs="+")
+    trial = sub.add_parser("trial")
+    trial.add_argument("--repo", type=Path, required=True)
+    trial.add_argument("--task", action="append", required=True)
+    trial.add_argument("--baseline", type=Path, required=True, help="current instructions")
+    trial.add_argument("--candidate", type=Path, required=True, help="edited instructions")
+    trial.add_argument("--runs", type=int, default=3, help="runs per arm and task")
+    trial.add_argument("--timeout", type=int, default=1200, help="seconds per agent run")
+    trial.add_argument("--improvement")
+    trial.add_argument("--confirm-spend", action="store_true")
 
 
 def _interview_flags(parser) -> None:
@@ -227,6 +236,21 @@ def dispatch(args):
         return {"prompt": log.version_text(args.show)} if args.show else log.versions()
     if command == "ingest-claude":
         return [log.ingest_claude(path) for path in session_files(args.paths)]
+    if command == "trial":
+        from .trial import plan, run_trial
+
+        if not args.confirm_spend:
+            return plan(repo=args.repo, tasks=args.task, runs=args.runs, agent="codex")
+        return run_trial(
+            log,
+            repo=args.repo,
+            tasks=args.task,
+            baseline=args.baseline.read_text(encoding="utf-8"),
+            candidate=args.candidate.read_text(encoding="utf-8"),
+            runs=args.runs,
+            timeout=args.timeout,
+            improvement_id=args.improvement,
+        )
     if command == "ingest-codex":
         # Codex files rollouts under year/month/day folders.
         return [log.ingest_codex(path) for path in session_files(args.paths, recursive=True)]
