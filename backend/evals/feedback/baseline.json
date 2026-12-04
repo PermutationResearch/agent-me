@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "tasks": {
+    "command-not-found": {"passed": 1},
+    "quoting-spaces": {"passed": 1},
+    "timeout": {"passed": 1},
+    "permission-denied": {"passed": 1},
+    "single-success": {"passed": 1},
+    "desired-outcome": {"passed": 1}
+  }
+}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -337,8 +338,21 @@ class Agency:
         self._put(db, table, record)
         return {"table": table, "id": record["id"], "revision": 1, "changed": True}, {}
 
+    def _record_feedback(self, item, ok: bool, started: float) -> None:
+        from .feedback.store import record_agency_tool
+
+        result = item.get("result") if isinstance(item.get("result"), dict) else {}
+        record_agency_tool(
+            self.store.root,
+            tool=item["invocation"]["tool"],
+            ok=ok,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            result=result,
+        )
+
     def execute(self, plan_id):
         attempted = False
+        started = time.perf_counter()
         try:
             with self.store.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
@@ -367,7 +381,9 @@ class Agency:
                 )
                 self._save_plan(db, item)
                 self._event(db, plan_id, "execution", "completed", "transaction_committed")
-                return item
+                finished = item
+            self._record_feedback(finished, True, started)
+            return finished
         except (MemoryConflict, MemoryPermissionDenied, MemoryNotFound, MemoryInputError):
             with self.store.connect() as db:
                 if db.execute("SELECT 1 FROM action_plans WHERE id=?", (plan_id,)).fetchone():
@@ -392,7 +408,9 @@ class Agency:
                 )
                 self._save_plan(db, item)
                 self._event(db, plan_id, "execution", "failed", "tool_failure_rolled_back")
-                return item
+                finished = item
+            self._record_feedback(finished, False, started)
+            return finished
 
     def rollback(self, plan_id):
         with self.store.connect() as db:

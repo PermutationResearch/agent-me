@@ -122,3 +122,46 @@ def test_tampered_content_and_insufficient_conversation_groups_are_rejected():
         event["conversation_id"] = "one-conversation"
     with pytest.raises(ValueError, match="3 conversations"):
         prepare_pack_dataset(recount(pack))
+
+
+def as_v2(pack, call_id=None):
+    pack = copy.deepcopy(pack)
+    pack["schema"] = "agent-me.trace-pack.v2"
+    for event in pack["events"]:
+        event["call_id"] = call_id
+    return seal(pack)
+
+
+def test_validate_pack_accepts_v1_and_v2_and_keeps_the_fixture_valid():
+    v1 = selected_pack()
+    assert v1["schema"] == "agent-me.trace-pack.v1"
+    assert validate_pack(v1, 25 * 1024 * 1024) == v1
+    for call_id in (None, "toolu_01", "x" * 200):
+        v2 = as_v2(v1, call_id)
+        assert validate_pack(v2, 25 * 1024 * 1024) == v2
+
+
+def test_validate_pack_rejects_v1_with_call_id_and_v2_without_it():
+    v1 = selected_pack()
+    v1["events"][0]["call_id"] = "toolu_01"
+    with pytest.raises(InvalidPack):
+        validate_pack(seal(v1), 25 * 1024 * 1024)
+    v2 = as_v2(selected_pack())
+    del v2["events"][0]["call_id"]
+    with pytest.raises(InvalidPack):
+        validate_pack(seal(v2), 25 * 1024 * 1024)
+
+
+@pytest.mark.parametrize("bad", ["", "   ", "x" * 201, 7, ["a"]])
+def test_validate_pack_rejects_malformed_call_id(bad):
+    v2 = as_v2(selected_pack())
+    v2["events"][0]["call_id"] = bad
+    with pytest.raises(InvalidPack):
+        validate_pack(seal(v2), 25 * 1024 * 1024)
+
+
+def test_validate_pack_call_id_is_covered_by_the_integrity_hash():
+    v2 = as_v2(selected_pack(), "toolu_01")
+    v2["events"][0]["call_id"] = "toolu_02"
+    with pytest.raises(InvalidPack, match="hash integrity"):
+        validate_pack(v2, 25 * 1024 * 1024)

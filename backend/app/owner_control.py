@@ -203,4 +203,7 @@ class OwnerControl:
                 ],
             )
             record(db, "owner.workspace_purge", counts={"deleted": sum(counts.values())})
+        from .feedback.store import erase_feedback
+
+        erase_feedback(self.store.root)
         return {"scope": "sqlite_state", "deleted_counts": counts, "owner_id": new_owner}

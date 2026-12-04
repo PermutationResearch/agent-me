@@ -8,7 +8,7 @@ Agent-Me helps people extract and own their AI-agent work history, optionally se
 
 The product direction combines open-source data extraction, GEPA prompt and skill optimization, custom agent harnesses, and training smaller models for a person's needs.
 
-**Turn your agent experience into portable data and measurable improvements.**
+**Turn your agent experience into portable data and improvements you can test on held-out cases.**
 
 [Public deployment](docs/PUBLIC_LAUNCH.md) · [Submit and review](docs/SUBMISSIONS.md) · [Trace studio](#trace-extraction-and-export) · [Quick start](#quick-start) · [Roadmap](ROADMAP.md) · [Architecture](docs/ARCHITECTURE.md) · [Learn](LEARN.md) · [Contribute](CONTRIBUTING.md)
 
@@ -187,6 +187,10 @@ make evaluate-semantic # Validate authored semantic benchmark labels; no model c
 
 The default evaluator reports `COLLABORATION_EVAL 4/4 passed`. CI also runs backend tests, frontend lint/typecheck/tests/build, documentation validation, both workflow policies, and container smoke tests. See [Lesson 06](course/06-evaluation/README.md) and the [evaluation fixtures](course/fixtures/collaboration_cases.json).
 
+## Feedback log
+
+The private workspace can record tool and command outcomes as they happen: redacted transcripts, a SQLite failure log, frustration and `/bad`-style interviews, a failure-streak metric, and an offline replay/eval gate. Prompt edits stay proposed until you approve them. Details and the Mac commands are in [Feedback log](docs/FEEDBACK.md).
+
 ## Quick start
 
 ### Docker Compose
@@ -302,7 +306,7 @@ The main product path is:
 
 1. **Extract and own:** open-source connectors and portable, reviewable trace packs.
 2. **Optionally sell:** contributors can submit selected trace packs, receive a priced proposal, and respond through a private receipt; final purchasing and payment flows remain to be built.
-3. **Measure and optimize:** evaluate the user's stack and improve prompts and skills with GEPA. A local proposal-and-comparison flow exists; stronger task replay and stack integration remain planned.
+3. **Measure and optimize:** evaluate the user's stack and improve prompts and skills with GEPA. A local proposal-and-comparison flow exists; it reports a model-judge proxy score on held-out cases, not a proven improvement; stronger task replay and stack integration remain planned.
 4. **Build a harness:** package the tools, context, policies, and evaluation cases needed for the user's work.
 5. **Train a smaller model:** curate suitable examples, train or adapt a model, and compare it on tasks held out from training.
 6. **Deliver and improve:** return usable artifacts, measurements, and provenance that the owner can export and run.

@@ -130,3 +130,31 @@ async def test_public_submission_survives_a_new_lifespan_without_exposing_tokens
         assert (await client.get(BUYER, headers=BUYER_AUTH)).json()["total"] == 1
     database = Path(config.trace_submission_data_dir) / "submissions.sqlite3"
     assert database.stat().st_mode & 0o777 == 0o600
+
+
+async def test_public_status_reports_the_hosted_pack_limit(public_market):
+    client, _ = public_market
+    status = (await client.get("/api/v1/trace-market/status")).json()
+    assert status["max_pack_bytes"] == 4 * 1024 * 1024
+
+
+@pytest.mark.parametrize(("public", "expected"), [(True, 413), (False, 200)])
+async def test_public_submission_body_is_capped_before_buffering(tmp_path, public, expected):
+    from starlette.responses import PlainTextResponse
+
+    from app.request_limits import RequestBodyLimitMiddleware
+
+    reached = []
+
+    async def route(scope, receive, send):
+        reached.append(scope["path"])
+        await PlainTextResponse("ok")(scope, receive, send)
+
+    config = public_config(tmp_path) if public else Settings(_env_file=None)
+    limited = RequestBodyLimitMiddleware(route, settings=config)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=limited), base_url="https://agent.example"
+    ) as client:
+        response = await client.post(BASE, content=b"x" * (4 * 1024 * 1024 + 1))
+    assert response.status_code == expected
+    assert reached == ([] if public else [BASE])

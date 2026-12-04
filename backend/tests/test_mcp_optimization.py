@@ -66,7 +66,11 @@ def test_real_gepa_uses_selected_cases_with_no_held_out_conversations_in_reflect
         model=model,
     )
     assert result["best_artifact"] == "Cite evidence and state uncertainty."
-    assert result["improved"] is True
+    # One held-out conversation of two tasks is below the minimum sample: no verdict.
+    assert result["candidate_test_score"] > result["baseline_test_score"]
+    assert result["improved"] is None
+    assert result["improved_reason"] == "insufficient_test_examples"
+    assert result["test_examples"] == 2
     assert result["promotion_performed"] is False
     assert model.reflections
     heldout = [case["question"] for case in data["splits"]["test"]]
@@ -121,7 +125,9 @@ def test_cli_runs_real_gepa_through_local_ollama_http_and_leaves_source_untouche
         assert completed.stdout == "", "Optimization must not corrupt MCP stdio or leak trace text."
         result = json.loads(output.read_text())
         assert result["status"] == "completed"
-        assert result["result"]["improved"] is True
+        assert result["result"]["improved"] is None
+        assert result["result"]["adoptable"] is False
+        assert result["result"]["test_examples"] == 2
         assert result["result"]["promotion_performed"] is False
         assert result["dataset_summary"]["total_examples"] == 6
         assert result["dataset_summary"]["split_conversations"] == {
@@ -150,3 +156,54 @@ def test_check_reports_real_optimizer_availability_without_model_request():
     value = json.loads(completed.stdout)
     assert value["available"] is availability()["available"]
     assert value["model_execution"] == "local_ollama"
+
+
+def test_a_malformed_request_is_reported_as_invalid(tmp_path):
+    request, output, _ = request_files(tmp_path)
+    body = json.loads(request.read_text())
+    del body["model"]
+    request.write_text(json.dumps(body))
+    assert run_request(request, output) == 1
+    result = json.loads(output.read_text())
+    assert result["error"].startswith("Invalid optimization request")
+    assert "diagnostics_path" not in result
+
+
+@pytest.mark.skipif(not availability()["available"], reason="GEPA extra is not installed")
+def test_unexpected_failure_keeps_a_private_redacted_traceback(tmp_path, monkeypatch):
+    secret = "sk-" + "a1b2c3d4e5f6g7h8i9j0k1l2"
+
+    def broken(**_):
+        # A TypeError after parsing is a bug, not an invalid request.
+        raise TypeError(f"unsupported operand while using {secret}")
+
+    monkeypatch.setattr("app.optimization_engine.execute", broken)
+    request, output, _ = request_files(tmp_path)
+    assert run_request(request, output) == 1
+    result = json.loads(output.read_text())
+    assert result["error"].startswith("Optimization stopped unexpectedly")
+    assert not result["error"].startswith("Invalid optimization request")
+    relative = result["diagnostics_path"]
+    assert relative == "result.diagnostics.txt" and not Path(relative).is_absolute()
+    file = output.parent / relative
+    assert file.stat().st_mode & 0o777 == 0o600
+    text = file.read_text()
+    assert text.startswith("exception_type: TypeError")
+    assert "Traceback (most recent call last)" in text
+    assert secret not in text and "[redacted:openai_key]" in text
+
+
+@pytest.mark.skipif(not availability()["available"], reason="GEPA extra is not installed")
+def test_preflight_rejects_an_insufficient_budget_before_any_run(tmp_path, capsys, monkeypatch):
+    from app.mcp_optimization import main, preflight
+    from app.optimization_engine import minimum_budget
+
+    required = minimum_budget(prepare_pack_dataset(selected_pack(personal=True)))
+    ok, _, _ = request_files(tmp_path, max_metric_calls=required)
+    assert preflight(ok)["minimum_metric_calls"] == required
+    low, _, _ = request_files(tmp_path, max_metric_calls=required - 1)
+    monkeypatch.setattr(sys, "argv", ["app.mcp_optimization", "--preflight", "--request", str(low)])
+    assert main() == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is False
+    assert f"at least {required} metric calls" in report["error"]

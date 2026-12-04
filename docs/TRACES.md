@@ -65,7 +65,10 @@ Supported text sources:
 - agent-trace `events.ndjson`;
 - normalized JSON/JSONL conversations with `source`, `conversation_id` or
   `identity`, and `events` containing `role`, `kind`, and `text` or `content`;
-- Agent-Me trace pack v1 JSON exports.
+- Agent-Me trace pack v1 and v2 JSON exports.
+
+`~/.claude`, `~/.codex` and `~/.omp` are hidden folders. On macOS, press
+Cmd+Shift+. in the file picker to show them.
 
 Choose up to 100 files, 25 MiB per file, 100 MiB total, and 50,000 extracted events
 per batch. Each exported pack is at most 25 MiB so it can be reopened. Export
@@ -101,10 +104,24 @@ intent and selection are not carried into a new review; nothing becomes selected
 automatically. Historical text always has `trust: untrusted_trace` and
 `instruction_authority: none`, and is rendered as text rather than executed.
 
-## Portable pack v1
+## Portable pack v2 (and v1)
 
-The machine-readable [JSON schema](../frontend/public/schemas/trace-pack.v1.schema.json)
-is served at `/schemas/trace-pack.v1.schema.json`. It describes:
+New exports use `agent-me.trace-pack.v2`. Readers also accept `agent-me.trace-pack.v1`.
+The machine-readable [v2 JSON schema](../frontend/public/schemas/trace-pack.v2.schema.json)
+is served at `/schemas/trace-pack.v2.schema.json`; the
+[v1 schema](../frontend/public/schemas/trace-pack.v1.schema.json) stays at
+`/schemas/trace-pack.v1.schema.json`. v2 is v1 plus one required event field,
+`call_id`: a string of 1 to 200 characters, or `null`. A v1 event has exactly the
+v1 fields; a v2 event has exactly the v1 fields plus `call_id`.
+
+`call_id` names the tool call that a `tool_call` or `tool_result` event belongs
+to, so a reader can pair a result with its call even when parallel calls return
+out of order. It comes from the source format (Claude Code `tool_use` id and
+`tool_use_id`, Codex `call_id`, OMP/Pi `toolCall` id and `toolCallId`, agent-trace
+`call_id`/`tool_call_id`/`id`, normalized `call_id`). Every other event, and any
+call without an id in the source, has `null`. It is redacted like `tool_name` and
+covered by the integrity checksum. A v1 pack cannot say which call a result
+answers; do not guess by position. The packs describe:
 
 - `schema`, pack `id`, `created_at`, and `intent`;
 - a draft `offer` for sale exports, or `null` for personal exports;

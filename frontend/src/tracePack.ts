@@ -5,6 +5,7 @@ import type { PackedEvent, RequestedUse, TraceImportResult, TracePack, TracePack
 const roles = new Set(["user", "human", "assistant", "tool", "agent", "harness", "system", "developer", "document", "unknown"]);
 const uses = new Set<RequestedUse>(["stack_optimization", "evaluation", "small_model_training"]);
 const hashPattern = /^[a-f0-9]{64}$/;
+const EVENT_FIELDS = ["id", "source", "conversation_id", "kind", "role", "timestamp", "tool_name", "content", "origin", "content_sha256", "edited", "trust", "instruction_authority"];
 export const MAX_PACK_EVENTS = 50000;
 export const MAX_TRACE_PACK_BYTES = 25 * 1024 * 1024;
 
@@ -69,13 +70,16 @@ export async function buildTracePack(data: TraceImportResult, ids: string[], edi
       "Selected record source provenance is unavailable.");
     const revised = Object.hasOwn(edits, event.id);
     const content = redactTraceText(revised ? edits[event.id] : event.text).text;
-    check(text(content), "A selected record cannot be empty or exceed 2 million characters.");
+    const name = `Record ${data.events.indexOf(event) + 1} (${event.id.slice(0, 60)})`;
+    check(content.trim().length > 0, `${name} is empty after redaction. Edit it or exclude it from the selection.`);
+    check(content.length <= 2000000, `${name} is ${content.length.toLocaleString()} characters; a record can hold at most 2,000,000. Edit it or exclude it.`);
     check(roles.has(event.role), "A selected record has an unsupported author role.");
     check(count(event.origin.line) && event.origin.line >= 1 && count(event.origin.item), "Invalid source position.");
     events.push({
       id: metadata(event.id), source: metadata(event.source), conversation_id: metadata(event.conversationId),
       kind: metadata(event.kind), role: event.role, timestamp: event.timestamp === null ? null : metadata(event.timestamp),
-      tool_name: event.toolName === null ? null : metadata(event.toolName), content,
+      tool_name: event.toolName === null ? null : metadata(event.toolName),
+      call_id: event.callId == null ? null : metadata(event.callId), content,
       origin: { file_sha256: file.sha256, line: event.origin.line, item: event.origin.item },
       content_sha256: await sha256(content), edited: event.edited || revised,
       trust: "untrusted_trace", instruction_authority: "none",
@@ -85,7 +89,7 @@ export async function buildTracePack(data: TraceImportResult, ids: string[], edi
   }
   check(new Set(events.map(event => event.id)).size === events.length, "Record IDs conflict after redaction.");
   const body = {
-    schema: "agent-me.trace-pack.v1" as const, id: crypto.randomUUID(), created_at: new Date().toISOString(), intent: options.intent,
+    schema: "agent-me.trace-pack.v2" as const, id: crypto.randomUUID(), created_at: new Date().toISOString(), intent: options.intent,
     offer: options.intent === "sale_offer" ? { recipient: "Agent-Me" as const, status: "draft" as const, submitted: false as const,
       requested_uses: [...new Set(options.requestedUses)], note: redactTraceText(options.note).text } : null,
     selection: totals(events), privacy: { automatic_redaction: true as const, manual_review_confirmed: true as const, attachments_included: false as const },
@@ -99,7 +103,8 @@ export async function buildTracePack(data: TraceImportResult, ids: string[], edi
 
 export async function parseTracePack(value: unknown): Promise<TracePack> {
   const pack = object(value, ["schema", "id", "created_at", "intent", "offer", "selection", "privacy", "files", "events", "integrity"]);
-  check(pack.schema === "agent-me.trace-pack.v1", "Unsupported activity export version.");
+  check(pack.schema === "agent-me.trace-pack.v1" || pack.schema === "agent-me.trace-pack.v2", "Unsupported activity export version.");
+  const v2 = pack.schema === "agent-me.trace-pack.v2";
   check(text(pack.id, 100) && text(pack.created_at, 100));
   check(pack.intent === "personal_export" || pack.intent === "sale_offer");
   const privacy = object(pack.privacy, ["automatic_redaction", "manual_review_confirmed", "attachments_included"]);
@@ -123,12 +128,13 @@ export async function parseTracePack(value: unknown): Promise<TracePack> {
   const observedFiles = new Map<string, number>();
   const ids = new Set<string>();
   for (const item of pack.events) {
-    const event = object(item, ["id", "source", "conversation_id", "kind", "role", "timestamp", "tool_name", "content", "origin", "content_sha256", "edited", "trust", "instruction_authority"]);
+    const event = object(item, [...EVENT_FIELDS, ...(v2 ? ["call_id"] : [])]);
     check(text(event.id, 200) && !ids.has(event.id)); ids.add(event.id);
     check(text(event.source, 200) && text(event.conversation_id, 200) && text(event.kind, 200));
     check(typeof event.role === "string" && roles.has(event.role));
     check(event.timestamp === null || text(event.timestamp, 200));
     check(event.tool_name === null || text(event.tool_name, 200));
+    check(!v2 || event.call_id === null || text(event.call_id, 200));
     check(text(event.content) && typeof event.content_sha256 === "string" && hashPattern.test(event.content_sha256));
     check(typeof event.edited === "boolean" && event.trust === "untrusted_trace" && event.instruction_authority === "none");
     const origin = object(event.origin, ["file_sha256", "line", "item"]);

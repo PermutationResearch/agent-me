@@ -142,11 +142,30 @@ def prepare_dataset(index: CorpusIndex, query: str, example_limit: int = 18) -> 
             "At least 6 distinct historical tasks are required; broaden the archive query"
         )
 
-    cases.sort(
-        key=lambda case: _digest(f"{index.expected_sha256}:{_normalized(query)}:{case['id']}")
+    # Split whole conversations, never single cases: two tasks from one conversation
+    # share context and must not straddle train and test.
+    by_conversation = defaultdict(list)
+    for case in cases:
+        by_conversation[case["conversation_id"]].append(case)
+    if len(by_conversation) < 3:
+        raise ValueError(
+            "Cases from at least 3 distinct conversations are required; broaden the archive query"
+        )
+    keys = sorted(
+        by_conversation,
+        key=lambda key: _digest(f"{index.expected_sha256}:{_normalized(query)}:{key}"),
     )
-    held_out = max(1, len(cases) // 5)
-    training_end = len(cases) - 2 * held_out
+    held_out = max(1, len(keys) // 5)
+    training_end = len(keys) - 2 * held_out
+
+    def gather(group):
+        return [case for key in group for case in by_conversation[key]]
+
+    splits = {
+        "train": gather(keys[:training_end]),
+        "validation": gather(keys[training_end:-held_out]),
+        "test": gather(keys[-held_out:]),
+    }
     return {
         "id": uuid4().hex,
         "query": query,
@@ -154,11 +173,8 @@ def prepare_dataset(index: CorpusIndex, query: str, example_limit: int = 18) -> 
         "source_counts": dict(Counter(case["source"] for case in cases)),
         "total_examples": len(cases),
         "excluded_duplicate_tasks": excluded_duplicates,
-        "splits": {
-            "train": cases[:training_end],
-            "validation": cases[training_end:-held_out],
-            "test": cases[-held_out:],
-        },
+        "conversation_count": len(keys),
+        "splits": splits,
         "trust": UNTRUSTED,
         "instruction_authority": "none",
         "historical_answers_are_verified": False,

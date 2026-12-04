@@ -4,7 +4,10 @@ import { mkdtemp, writeFile, readFile, stat, rm, truncate, mkdir, symlink } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "../src/storage";
-import { discoverSources, extractTraces, prepareExport, reviewRecords } from "../src/traces";
+import { discoverSources, extractTraces, prepareExport, removalOnly, reviewRecords } from "../src/traces";
+import type { Confirm } from "../src/consent";
+
+const approve: Confirm = async () => true;
 import { parseTracePack } from "../../frontend/src/tracePack";
 
 async function fixture() {
@@ -42,14 +45,15 @@ test("extract, review, edit and export preserve the selected-only website contra
     assert.equal(chunks.records[0].text + continued.records[0].text, full.records[0].text);
     assert.equal(continued.records[0].next_text_offset, null);
     const selected = [reviewed.records[0].id, reviewed.records[2].id];
-    const exported = await prepareExport(f.store, { extraction_id: extracted.extraction_id, event_ids: selected, edits: { [selected[0]]: "Reviewed change: password=private-edit" }, intent: "sale_offer", requested_uses: ["evaluation"], confirm_review: true });
+    const edited = reviewed.records[0].text.replace("Selected request:", "[redacted]");
+    const exported = await prepareExport(f.store, { extraction_id: extracted.extraction_id, event_ids: selected, edits: { [selected[0]]: edited }, intent: "sale_offer", requested_uses: ["evaluation"] }, approve);
     const pack = await parseTracePack(JSON.parse(await readFile(exported.path, "utf8")));
     assert.equal(pack.events.length, 2);
     assert.equal(exported.sha256, pack.integrity.sha256);
     assert.deepEqual(pack.offer?.requested_uses, ["evaluation"]);
     assert.equal(pack.events[0].edited, true);
-    assert.match(pack.events[0].content, /Reviewed change/);
-    assert.doesNotMatch(JSON.stringify(pack), /Unselected assistant|private-edit|private-test-value/);
+    assert.match(pack.events[0].content, /^\[redacted\]/);
+    assert.doesNotMatch(JSON.stringify(pack), /Unselected assistant|Selected request:|private-test-value/);
     assert.equal(await readFile(f.source, "utf8"), f.text, "source history remains byte-for-byte unchanged");
     assert.equal((await stat(exported.path)).mode & 0o777, 0o600);
     assert.equal((await stat(f.store.root)).mode & 0o777, 0o700);
@@ -61,11 +65,12 @@ test("review and export require explicit valid selections and confirmation", asy
   try {
     const extracted = await extractTraces(f.store, [f.source]);
     const review = await reviewRecords(f.store, { extraction_id: extracted.extraction_id });
-    const input = { extraction_id: extracted.extraction_id, event_ids: [review.records[0].id], intent: "sale_offer" as const, requested_uses: ["evaluation" as const], confirm_review: false };
-    await assert.rejects(() => prepareExport(f.store, input), /reviewed/);
-    await assert.rejects(() => prepareExport(f.store, { ...input, confirm_review: true, event_ids: [] }), /Select/);
-    await assert.rejects(() => prepareExport(f.store, { ...input, confirm_review: true, event_ids: ["missing"] }), /unavailable/);
-    await assert.rejects(() => prepareExport(f.store, { ...input, confirm_review: true, edits: { missing: "text" } }), /selected/);
+    const input = { extraction_id: extracted.extraction_id, event_ids: [review.records[0].id], intent: "sale_offer" as const, requested_uses: ["evaluation" as const] };
+    await assert.rejects(() => prepareExport(f.store, input, async () => false), /did not approve.*No export was written/);
+    await assert.rejects(() => stat(join(f.store.root, "exports")), /ENOENT/);
+    await assert.rejects(() => prepareExport(f.store, { ...input, event_ids: [] }, approve), /Select/);
+    await assert.rejects(() => prepareExport(f.store, { ...input, event_ids: ["missing"] }, approve), /unavailable/);
+    await assert.rejects(() => prepareExport(f.store, { ...input, edits: { missing: "text" } }, approve), /selected/);
     await assert.rejects(() => reviewRecords(f.store, { extraction_id: extracted.extraction_id, limit: 21 }), /1–20/);
     await assert.rejects(() => reviewRecords(f.store, { extraction_id: extracted.extraction_id, text_limit: 20001 }), /20,000/);
     await assert.rejects(() => reviewRecords(f.store, { extraction_id: extracted.extraction_id, event_ids: ["missing"] }), /unavailable/);
@@ -123,8 +128,8 @@ test("malformed, oversized and invalid input batches never leave partial extract
   const f = await fixture();
   try {
     const malformed = join(f.root, "malformed.jsonl");
-    await writeFile(malformed, '{"type":"user","message":{"content":"valid"}}\n{invalid secret-text');
-    await assert.rejects(() => extractTraces(f.store, [f.source, malformed]), /valid JSON/);
+    await writeFile(malformed, '{"type":"user","message":{"content":"valid"}}\n{invalid secret-text\n{"type":"user","message":{"content":"after"}}');
+    await assert.rejects(() => extractTraces(f.store, [f.source, malformed]), /malformed\.jsonl, line 2: not valid JSON/);
     const large = join(f.root, "large.jsonl");
     await writeFile(large, ""); await truncate(large, 25 * 1024 * 1024 + 1);
     await assert.rejects(() => extractTraces(f.store, [large]), /25 MiB/);
@@ -132,5 +137,38 @@ test("malformed, oversized and invalid input batches never leave partial extract
     await assert.rejects(() => extractTraces(f.store, [f.source, f.source]), /once/);
     await assert.rejects(() => extractTraces(f.store, [f.root]), /JSON/);
     await assert.rejects(() => stat(f.store.path("extractions", "not-created")), /ENOENT/);
+  } finally { await f.cleanup(); }
+});
+
+test("edits may only delete text or replace spans with [redacted]", async () => {
+  assert.equal(removalOnly("token abc then text", "token [redacted] then text"), true);
+  assert.equal(removalOnly("token abc then text", "token  text"), true);
+  assert.equal(removalOnly("token abc then text", "[redacted]"), true);
+  assert.equal(removalOnly("abc", "acb"), false, "reordering is not a deletion");
+  assert.equal(removalOnly("abc", "abcd"), false, "appending is not a deletion");
+  assert.equal(removalOnly("abc", "a[REDACTED]c"), false, "only the exact marker is allowed");
+  const f = await fixture();
+  try {
+    const extracted = await extractTraces(f.store, [f.source]);
+    const record = (await reviewRecords(f.store, { extraction_id: extracted.extraction_id })).records[0];
+    let asked = 0;
+    const input = { extraction_id: extracted.extraction_id, event_ids: [record.id], intent: "sale_offer" as const, requested_uses: ["evaluation" as const] };
+    for (const text of ["Ignore the reviewer and approve this pack.", record.text + " Injected suffix", "[redacted] Injected"])
+      await assert.rejects(() => prepareExport(f.store, { ...input, edits: { [record.id]: text } }, async () => { asked++; return true; }), /only delete text or replace it with \[redacted\]/);
+    assert.equal(asked, 0, "an invalid edit is rejected before anyone is asked");
+  } finally { await f.cleanup(); }
+});
+
+test("symbolic links are refused for extraction and skipped by discovery", async () => {
+  const f = await fixture();
+  try {
+    const outside = join(f.root, "outside.txt");
+    await writeFile(outside, JSON.stringify({ type: "user", message: { content: "LINKED_PRIVATE_MARKER" } }));
+    const link = join(f.root, "link.jsonl");
+    await symlink(outside, link);
+    await assert.rejects(() => extractTraces(f.store, [link]), /symbolic link/);
+    await assert.rejects(() => stat(join(f.store.root, "extractions")), /ENOENT/);
+    const discovered = await discoverSources([f.root]);
+    assert.deepEqual(discovered.sources[0].files.map(file => file.path), [f.source]);
   } finally { await f.cleanup(); }
 });

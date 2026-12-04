@@ -21,6 +21,29 @@ JUDGE_RESPONSE_SCHEMA = {
 }
 
 
+# A held-out gain is reported as an improvement only when the test set is large enough
+# and the gain clears a margin. Model-judge scores are noisy; a one-task or tiny-gain
+# difference is within that noise. Both gates must pass for ``improved: true``.
+MIN_TEST_EXAMPLES = 3
+MIN_IMPROVEMENT_MARGIN = 0.05
+
+
+def verdict(
+    distinct: bool, baseline: float, candidate: float | None, test_examples: int
+) -> tuple[bool | None, str]:
+    """Return ``(improved, reason)``; ``improved`` is None when the evidence cannot decide."""
+    if not distinct or candidate is None:
+        return False, "original_retained"
+    if test_examples < MIN_TEST_EXAMPLES:
+        return None, "insufficient_test_examples"
+    gain = candidate - baseline
+    if gain <= 0:
+        return False, "no_gain"
+    if gain < MIN_IMPROVEMENT_MARGIN - 1e-9:
+        return None, "gain_below_margin"
+    return True, "margin_and_sample_met"
+
+
 class OllamaModel:
     def __init__(self, url: str, model: str, timeout: float = 180):
         self.url, self.model, self.timeout = url.rstrip("/"), model, timeout
@@ -245,7 +268,9 @@ def execute(
 
     baseline_score = held_out_scores(seed, "baseline")
     candidate_score = held_out_scores(best, "candidate") if distinct else None
-    improved = distinct and candidate_score > baseline_score
+    improved, improved_reason = verdict(
+        distinct, baseline_score, candidate_score, len(splits["test"])
+    )
     search_summary = {
         key: search_report[key]
         for key in ("proposal_attempts", "proposals_generated", "accepted", "rejected", "skipped")
@@ -262,6 +287,11 @@ def execute(
         "candidate_test_score": candidate_score,
         "validation_score": float(result.val_aggregate_scores[result.best_idx]),
         "improved": improved,
+        "improved_reason": improved_reason,
+        "adoptable": improved is True,
+        "test_examples": len(splits["test"]),
+        "min_test_examples": MIN_TEST_EXAMPLES,
+        "min_improvement_margin": MIN_IMPROVEMENT_MARGIN,
         "comparison_status": "distinct_candidate_tested" if distinct else "original_retained",
         "search_summary": search_summary,
         "evaluation_summary": {
@@ -284,8 +314,15 @@ def execute(
         "recommendation": (
             "Original retained. No distinct candidate was selected for a held-out comparison."
             if not distinct
-            else "Review the candidate; held-out model-judge scores improved."
+            else "Review the candidate; held-out model-judge scores improved by at least "
+            f"{MIN_IMPROVEMENT_MARGIN} on {len(splits['test'])} held-out examples."
             if improved
+            else "Inconclusive: the held-out set has fewer than "
+            f"{MIN_TEST_EXAMPLES} examples, so no improvement is claimed."
+            if improved_reason == "insufficient_test_examples"
+            else "Inconclusive: the held-out gain is below the "
+            f"{MIN_IMPROVEMENT_MARGIN} margin, so no improvement is claimed."
+            if improved_reason == "gain_below_margin"
             else "No measured held-out improvement. Keep the original unless reviewed."
         ),
         "model_calls": progress["model_calls"],

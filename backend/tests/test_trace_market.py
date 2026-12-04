@@ -288,3 +288,94 @@ async def test_quota_retry_and_withdraw_releases_capacity(market):
     assert (await submit(client, headers=other)).status_code == 503
     await client.post(BASE + "/" + sid + "/withdraw", headers=RECEIPT, json={})
     assert (await submit(client, headers=other)).status_code == 201
+
+
+def with_content(content):
+    pack = fixture_pack()
+    pack["events"][0]["content"] = content
+    pack["events"][0]["content_sha256"] = hashlib.sha256(content.encode()).hexdigest()
+    return seal(pack)
+
+
+def database_dump(config):
+    with sqlite3.connect(Path(config.trace_submission_data_dir) / "submissions.sqlite3") as db:
+        return "\n".join(db.iterdump())
+
+
+@pytest.mark.parametrize("decliner", ["buyer", "contributor"])
+async def test_decline_removes_pack_content_and_releases_quota(market, decliner):
+    client, config = market
+    sid = (await submit(client)).json()["submission"]["id"]
+    path = BUYER + "/" + sid
+    if decliner == "buyer":
+        response = await client.post(
+            path + "/review", headers=BUYER_AUTH, json={"status": "declined", "note": "Not a fit"}
+        )
+    else:
+        offer = await client.post(
+            path + "/offers",
+            headers=BUYER_AUTH,
+            json={"amount_minor": 100, "currency": "USD", "proposed_uses": ["evaluation"]},
+        )
+        response = await client.post(
+            BASE + "/" + sid + "/respond",
+            headers=RECEIPT,
+            json={"offer_id": offer.json()["current_offer"]["id"], "decision": "decline"},
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "declined"
+    for url, headers in (
+        (BASE + "/" + sid + "/pack", RECEIPT),
+        (path + "/pack", BUYER_AUTH),
+        (path + "/events", BUYER_AUTH),
+    ):
+        assert (await client.get(url, headers=headers)).status_code == 410
+    # The contributor still sees the outcome; the buyer keeps the decision and notes.
+    assert (await client.get(BASE + "/" + sid, headers=RECEIPT)).json()["status"] == "declined"
+    if decliner == "buyer":
+        notes = (await client.get(path, headers=BUYER_AUTH)).json()["review_notes"]
+        assert [note["note"] for note in notes] == ["Not a fit"]
+    assert "Reviewed fictional task" not in database_dump(config)
+    config.trace_submission_storage_limit_bytes = 2000
+    other = {"Authorization": "Bearer " + "s" * 43}
+    assert (await submit(client, headers=other)).status_code == 201, "quota was not released"
+    assert (await submit(client)).status_code == 200  # a retry never restores declined content
+
+
+@pytest.mark.parametrize(
+    ("content", "label"),
+    [
+        ("Fictional record with token ghp_" + "A1b2" * 9 + " inside.", "github_token"),
+        ("curl -H 'Authorization: Bearer fictionalbearervalue123'", "authorization_header"),
+    ],
+    ids=["token_prefix", "auth_header"],
+)
+async def test_submission_with_a_secret_is_rejected_without_echoing_it(market, content, label):
+    client, config = market
+    pack = with_content(content)
+    response = await submit(client, pack=pack)
+    assert response.status_code == 422, response.text
+    assert pack["events"][0]["id"] in response.text and label in response.text
+    assert "A1b2A1b2" not in response.text and "fictionalbearervalue" not in response.text
+    assert not (Path(config.trace_submission_data_dir) / "submissions.sqlite3").exists()  # noqa: ASYNC240
+
+
+async def test_heuristic_redaction_differences_do_not_reject_an_honest_pack(market):
+    client, _ = market
+    content = "Fictional notes: alice@example.com edited /Users/alice/project, mode: fast."
+    assert (await submit(client, pack=with_content(content))).status_code == 201
+
+
+async def test_concurrent_validation_is_capped(market, monkeypatch):
+    client, _ = market
+    from app import trace_market
+
+    slots = trace_market.threading.BoundedSemaphore(1)
+    monkeypatch.setattr(trace_market, "VALIDATION_SLOTS", slots)
+    assert slots.acquire(blocking=False)  # another submission is being validated
+    try:
+        busy = await submit(client)
+        assert busy.status_code == 429 and busy.headers["retry-after"] == "5"
+    finally:
+        slots.release()
+    assert (await submit(client)).status_code == 201

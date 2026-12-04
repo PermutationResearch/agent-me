@@ -6,6 +6,16 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .config import Settings
 
+# The hosted Cloudflare Worker accepts at most 4 MiB packs; a public Python intake matches it,
+# so an anonymous client cannot make it buffer the private runtime's 26 MiB before any check.
+PUBLIC_SUBMISSION_BYTES = 4 * 1024 * 1024
+
+
+def submission_body_limit(settings: Settings) -> int:
+    if settings.trace_market_public:
+        return min(settings.max_trace_submission_body_bytes, PUBLIC_SUBMISSION_BYTES)
+    return settings.max_trace_submission_body_bytes
+
 
 class RequestBodyLimitMiddleware:
     """Reject oversized HTTP bodies before route-level JSON parsing.
@@ -24,7 +34,7 @@ class RequestBodyLimitMiddleware:
             return
 
         max_bytes = (
-            self.settings.max_trace_submission_body_bytes
+            submission_body_limit(self.settings)
             if scope.get("method") == "POST" and scope.get("path") == "/api/v1/trace-submissions"
             else self.settings.max_request_body_bytes
         )

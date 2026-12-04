@@ -126,6 +126,20 @@ it("withdraws active content, closes offers, and releases intake capacity", asyn
     env.TRACE_SUBMISSION_STORAGE_LIMIT_BYTES = "536870912";
     expect((await submit("s".repeat(43))).status).toBe(201);
 });
+it.each(["buyer", "contributor"])("a %s decline removes activity, releases capacity, and keeps the outcome", async decliner => {
+    const sid = (await created()).id;
+    if (decliner === "buyer")
+        expect((await request(BUYER + "/" + sid + "/review", buyer, { status: "declined", note: "Not a fit" })).status).toBe(200);
+    else {
+        const offer = (await (await request(BUYER + "/" + sid + "/offers", buyer, { amount_minor: 100, currency: "CAD", proposed_uses: ["evaluation"], message: "" })).json()).current_offer;
+        expect((await request(BASE + "/" + sid + "/respond", code, { offer_id: offer.id, decision: "decline" })).status).toBe(200);
+    }
+    expect(db.db.prepare("SELECT count(*) AS n FROM submission_chunks").get()?.n).toBe(0);
+    expect(db.db.prepare("SELECT pack_bytes FROM submissions WHERE id=?").get(sid)?.pack_bytes).toBe(0);
+    for (const path of [BASE + "/" + sid + "/pack", BUYER + "/" + sid + "/pack", BUYER + "/" + sid + "/events"])
+        expect((await request(path, path.startsWith(BUYER) ? buyer : code)).status).toBe(410);
+    expect((await (await request(BASE + "/" + sid, code)).json()).status).toBe("declined");
+});
 it("searches and paginates without leaking excluded records", async () => {
     const sid = (await created()).id;
     const page = await request(BUYER + "/" + sid + "/events?query=verify&offset=0&limit=1", buyer);

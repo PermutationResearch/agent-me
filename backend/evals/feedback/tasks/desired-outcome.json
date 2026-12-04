@@ -1,0 +1,8 @@
+{
+  "name": "desired-outcome",
+  "prompt": "Produce the build the owner asked for.",
+  "check": {"stdout_contains": "build succeeded"},
+  "failing": {"exit_code": 1, "stdout": "", "stderr": "build failed"},
+  "solution": {"exit_code": 0, "stdout": "build succeeded", "stderr": ""},
+  "flaky": false
+}

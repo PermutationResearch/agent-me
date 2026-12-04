@@ -5,12 +5,14 @@ from __future__ import annotations
 import re
 import secrets
 import sqlite3
+import threading
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 from .config import Settings, get_settings
+from .request_limits import PUBLIC_SUBMISSION_BYTES
 from .trace_market_store import STATUSES, MarketError, SubmissionStore
 from .trace_pack import MAX_EVENTS, InvalidPack, PackTooLarge, validate_pack
 
@@ -18,6 +20,9 @@ router = APIRouter(prefix="/api/v1", tags=["Trace market"])
 RECEIPT_SCHEMA = "agent-me.submission-receipt.v1"
 RECEIPT_PATTERN = re.compile(r"[A-Za-z0-9_-]{43,128}\Z")
 Use = Literal["stack_optimization", "evaluation", "small_model_training"]
+# Validation and the secret scan are CPU-bound; a small cap keeps parallel uploads from
+# occupying every worker thread. Callers over the cap get 429 and retry with the same receipt.
+VALIDATION_SLOTS = threading.BoundedSemaphore(2)
 
 
 class StrictRequest(BaseModel):
@@ -105,6 +110,45 @@ def buyer_auth(
     return config
 
 
+def pack_limit(config: Settings) -> int:
+    if config.trace_market_public:
+        return min(config.trace_submission_max_bytes, PUBLIC_SUBMISSION_BYTES)
+    return config.trace_submission_max_bytes
+
+
+def reject_secrets(pack: dict) -> None:
+    """Refuse a pack holding a high-confidence credential, naming the record and kind only."""
+    from .feedback.redact import find_secrets  # owned by the feedback module, which adds rules
+
+    for event in pack["events"]:
+        labels = find_secrets(event["content"])
+        if labels:
+            raise HTTPException(
+                422,
+                f"Record {event['id']} appears to contain a secret ({', '.join(labels)}). "
+                "Remove it, then prepare and review a new pack.",
+            )
+
+
+def checked_pack(value: dict, config: Settings) -> dict:
+    if not VALIDATION_SLOTS.acquire(blocking=False):
+        raise HTTPException(
+            429,
+            "Too many submissions are being checked. Retry shortly with the same receipt.",
+            headers={"Retry-After": "5"},
+        )
+    try:
+        pack = validate_pack(value, pack_limit(config))
+        reject_secrets(pack)
+        return pack
+    except PackTooLarge:
+        raise HTTPException(413, "Selected pack exceeds the configured size limit.") from None
+    except InvalidPack as exc:
+        raise HTTPException(422, str(exc)) from None
+    finally:
+        VALIDATION_SLOTS.release()
+
+
 def store(config: Settings) -> SubmissionStore:
     return SubmissionStore(
         config.trace_submission_data_dir, config.trace_submission_storage_limit_bytes
@@ -125,7 +169,7 @@ def status(config: Settings = Depends(get_settings)):
     enabled = market_enabled(config)
     return {
         "enabled": enabled,
-        "max_pack_bytes": config.trace_submission_max_bytes,
+        "max_pack_bytes": pack_limit(config),
         "max_events": MAX_EVENTS,
         "receipt_schema": RECEIPT_SCHEMA,
         "reason": None if enabled else "Trace submissions are not currently available.",
@@ -141,12 +185,7 @@ def submit(
 ):
     if payload.confirm_submission is not True:
         raise HTTPException(422, "Confirm that you want to send this selected pack to Agent-Me.")
-    try:
-        pack = validate_pack(payload.pack, config.trace_submission_max_bytes)
-    except PackTooLarge:
-        raise HTTPException(413, "Selected pack exceeds the configured size limit.") from None
-    except InvalidPack as exc:
-        raise HTTPException(422, str(exc)) from None
+    pack = checked_pack(payload.pack, config)
     detail, created = invoke(
         store(config).submit, pack, payload.title, payload.contributor_alias, receipt
     )

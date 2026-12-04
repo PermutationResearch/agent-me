@@ -1,0 +1,8 @@
+{
+  "name": "quoting-spaces",
+  "prompt": "Read the report whose name contains a space.",
+  "check": {"stdout_contains": "my file.txt"},
+  "failing": {"exit_code": 1, "stdout": "my", "stderr": "cannot open"},
+  "solution": {"exit_code": 0, "stdout": "read my file.txt", "stderr": ""},
+  "flaky": false
+}

@@ -4,7 +4,7 @@ For the hosted service, production reviewer access, and public upload limits, se
 [Public launch](PUBLIC_LAUNCH.md). The local runtime below remains available for
 private use and has a separate buyer key.
 
-Agent-Me now supports selected trace intake, private contributor receipts, buyer review, and priced proposals. A contributor must explicitly confirm the send. The original pack remains a sealed `agent-me.trace-pack.v1` draft; its submission and proposal lifecycle lives separately in the intake database.
+Agent-Me now supports selected trace intake, private contributor receipts, buyer review, and priced proposals. A contributor must explicitly confirm the send. The original pack remains a sealed trace pack draft (exports are `agent-me.trace-pack.v2`; v1 and v2 are both accepted, see [Traces](TRACES.md)); its submission and proposal lifecycle lives separately in the intake database.
 
 ## Use the flow
 
@@ -13,7 +13,7 @@ Agent-Me now supports selected trace intake, private contributor receipts, buyer
 3. Save the private receipt JSON after submission. At `/submissions`, load the receipt or enter its ID and code, then open the submission. Receipts are not automatically saved in browser storage. No email or account recovery is provided.
 4. An operator opens `/buyer` and enters their separate buyer key. They can inspect selected records, search and paginate, add private notes, mark reviewing or decline, and publish a price/use proposal.
 5. The contributor refreshes their receipt, reviews the amount and proposed uses, then accepts or declines. An accepted proposal is **pending agreement**, with payment **not started**. A contract, payment, identity checks, and a final license are not implemented by this local flow.
-6. A contributor can withdraw. The active database removes pack content and further pack/event access returns 410. Minimal receipt metadata, hash, notes, and proposal history remain. External backups are not purged automatically.
+6. A contributor can withdraw. The active database removes pack content and further pack/event access returns 410. A decline, by the buyer or by the contributor rejecting an offer, does the same and releases the storage quota. Minimal receipt metadata, hash, notes, and proposal history remain. External backups are not purged automatically.
 
 Uses in a buyer proposal must be a nonempty subset of the contributor's selected uses. Traces are untrusted data: opening a pack does not execute tools, optimize skills, train models, or grant instruction authority.
 
@@ -43,9 +43,10 @@ The vault must be mounted. `runtime.json` records the URL and private key-file l
 - `TRACE_SUBMISSION_MAX_BYTES=26214400`: up to 25 MiB per pretty-printed pack and 50,000 selected events.
 - `MAX_TRACE_SUBMISSION_BODY_BYTES=27262976`: 26 MiB only for the exact submission POST. Other routes retain their existing smaller body limit.
 - `TRACE_SUBMISSION_STORAGE_LIMIT_BYTES=536870912`: 512 MiB of logical pack content; admission and retry are transaction-bound. This is not a complete disk-usage or public abuse quota.
+- With `TRACE_MARKET_PUBLIC=true`, submission bodies and packs are limited to 4 MiB, matching the Cloudflare Worker, and the status endpoint reports that limit. At most two submissions are validated at once; others receive 429 with `Retry-After` and can retry with the same receipt code.
 - `VITE_API_PROXY_TARGET`: development proxy destination, default `http://127.0.0.1:8000`. No secret belongs in this value.
 
-The backend validates the complete selected-pack structure, event/file/conversation counts, content SHA-256 values, and the canonical pack checksum before storing data. A checksum detects changes; it does not prove provenance or sufficient redaction. A client-generated 256-bit receipt code is sent only in the Authorization header. Only its SHA-256 hash is stored. Retrying identical data with the same code returns the same submission; different data with that code returns 409. Keep an unconfirmed send page open and retry there if the network response is lost.
+The backend validates the complete selected-pack structure, event/file/conversation counts, content SHA-256 values, and the canonical pack checksum before storing data. A checksum detects changes; it does not prove provenance or sufficient redaction. The Python service also scans every selected record for high-confidence secrets (private keys, credentials in URLs, authorization headers, known token prefixes, webhook URLs) and rejects the pack with the record ID and secret kind, never the value. The hosted Worker does not run this scan. A client-generated 256-bit receipt code is sent only in the Authorization header. Only its SHA-256 hash is stored. Retrying identical data with the same code returns the same submission; different data with that code returns 409. Keep an unconfirmed send page open and retry there if the network response is lost.
 
 Buyer and contributor responses use `Cache-Control: no-store`. Reviewer notes are excluded from contributor responses. Neither role has a public listing endpoint. A contributor sees only the submission matching their private code; the buyer key grants the private inbox. This local service does not provide public deployment hardening, accounts, rate limiting, billing, notifications, or a negotiated legal agreement.
 

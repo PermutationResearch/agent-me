@@ -23,6 +23,43 @@ describe("browser-local extraction", () => {
     expect(result.events[0].origin.line).toBe(1);
   });
 
+  it("pairs Claude parallel tool results with their own calls even when results arrive reversed", async () => {
+    const result = await importTraceFiles([file("session.jsonl", [
+      { type: "assistant", message: { content: [{ type: "tool_use", id: "toolu_A", name: "read", input: { path: "a" } }, { type: "tool_use", id: "toolu_B", name: "read", input: { path: "b" } }] } },
+      { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_B", content: "result B" }, { type: "tool_result", tool_use_id: "toolu_A", content: "result A" }] } },
+    ])]);
+    const calls = result.events.filter(event => event.kind === "tool_call");
+    const results = result.events.filter(event => event.kind === "tool_result");
+    expect(calls.map(event => event.callId)).toEqual(["toolu_A", "toolu_B"]);
+    expect(results.map(event => [event.text, event.callId])).toEqual([["result B", "toolu_B"], ["result A", "toolu_A"]]);
+  });
+
+  it("keeps Codex call ids on calls and outputs and leaves other events null", async () => {
+    const result = await importTraceFiles([file("rollout.jsonl", [
+      { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Running" }] } },
+      { type: "response_item", payload: { type: "function_call", name: "shell", arguments: "{}", call_id: "call_1" } },
+      { type: "response_item", payload: { type: "function_call_output", call_id: "call_1", output: "ok" } },
+    ])]);
+    expect(result.events.map(event => event.callId)).toEqual([null, "call_1", "call_1"]);
+  });
+
+  it("reads call ids from OMP, agent-trace and normalized records", async () => {
+    const omp = await importTraceFiles([file("omp.jsonl", [
+      { type: "session", id: "s" },
+      { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "bash", arguments: { c: 1 } }] } },
+      { type: "message", message: { role: "toolResult", toolCallId: "t1", toolName: "bash", content: [{ type: "text", text: "done" }] } },
+    ])]);
+    expect(omp.events.map(event => event.callId)).toEqual(["t1", "t1"]);
+    const agent = await importTraceFiles([file("agent.jsonl", [
+      { event_type: "tool_call", data: { tool_name: "x", id: "i1", arguments: { a: 1 } } },
+      { event_type: "tool_result", data: { tool_name: "x", tool_call_id: "i1", result: "r" } },
+    ])]);
+    expect(agent.events.map(event => event.callId)).toEqual(["i1", "i1"]);
+    const normalized = await importTraceFiles([file("n.jsonl", [{ source: "codex", conversation_id: "c", events: [
+      { role: "assistant", kind: "tool_call", content: "x", call_id: "n1" }, { role: "assistant", kind: "message", content: "y", call_id: "n1" }] }])]);
+    expect(normalized.events.map(event => event.callId)).toEqual(["n1", null]);
+  });
+
   it("uses the first Codex metadata, deduplicates replayed user messages, and keeps full tool output", async () => {
     const output = "complete tool output ".repeat(1000) + "terminal-marker";
     const result = await importTraceFiles([file("rollout.jsonl", [
@@ -72,7 +109,7 @@ describe("browser-local extraction", () => {
 
   it("rejects a malformed record anywhere in a batch rather than returning a partial import", async () => {
     const valid = file("first.jsonl", [{ type: "user", message: { content: "valid" } }]);
-    await expect(importTraceFiles([valid, new File(['{"secret":"NOT-FOR-ERROR"}\n{broken'], "secret-name.jsonl")])).rejects.toThrow(/valid JSON/i);
+    await expect(importTraceFiles([valid, new File(['{"secret":"NOT-FOR-ERROR"}\n{broken\n{"type":"user"}'], "secret-name.jsonl")])).rejects.toThrow(/secret-name\.jsonl, line 2: not valid JSON/i);
     await expect(importTraceFiles([new File([new Uint8Array([0xc3, 0x28])], "bad.jsonl")])).rejects.toThrow(/UTF-8/i);
   });
 
@@ -82,6 +119,67 @@ describe("browser-local extraction", () => {
     expect(result.warnings.length).toBeGreaterThan(0);
     await expect(importTraceFiles([file("unknown.json", [{ not_a_trace: "not-an-event" }])])).rejects.toThrow(/supported trace/i);
     await expect(importTraceFiles([new File(["not interpreted"], "archive.tar")])).rejects.toThrow(/JSON/i);
+  });
+
+  it("keeps a repeated Codex prompt that comes after an assistant reply, but drops the same-turn echo", async () => {
+    const user = (text: string) => ({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text }] } });
+    const result = await importTraceFiles([file("rollout.jsonl", [
+      { type: "event_msg", payload: { type: "user_message", message: "continue" } }, user("continue"),
+      { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "done step 1" }] } },
+      { type: "event_msg", payload: { type: "user_message", message: "continue" } }, user("continue"),
+      { type: "response_item", payload: { type: "function_call", name: "shell", arguments: "{}", call_id: "c" } },
+      user("continue"),
+    ])]);
+    expect(result.events.map(event => `${event.role}:${event.text}`)).toEqual(["user:continue", "assistant:done step 1", "user:continue", "assistant:{}", "user:continue"]);
+  });
+
+  it("skips a file with no supported events, naming it, while importing the rest", async () => {
+    const result = await importTraceFiles([
+      file("summary-only.jsonl", [{ type: "summary", summary: "s", leafUuid: "x" }]),
+      file("good.jsonl", [{ type: "user", message: { content: "kept" } }]),
+    ]);
+    expect(result.events.map(event => event.text)).toEqual(["kept"]);
+    expect(result.files).toHaveLength(1);
+    expect(result.warnings.join("\n")).toMatch(/summary-only\.jsonl: no supported trace events/);
+    await expect(importTraceFiles([file("snap.jsonl", [{ type: "file-history-snapshot", snapshot: {} }])])).rejects.toThrow(/snap\.jsonl.*no supported trace events/);
+  });
+
+  it("names the file and line of a parse error without size advice, and tolerates a truncated last line", async () => {
+    const good = JSON.stringify({ type: "user", message: { content: "first" } });
+    const middle = importTraceFiles([new File([`${good}\n{oops\n${good}`], "broken.jsonl")]);
+    await expect(middle).rejects.toThrow(/broken\.jsonl, line 2/);
+    await expect(middle).rejects.not.toThrow(/split/i);
+    const live = await importTraceFiles([new File([`${good}\n${good.slice(0, 20)}\n`], "live.jsonl")]);
+    expect(live.events).toHaveLength(1);
+    expect(live.warnings.join("\n")).toMatch(/live\.jsonl.*line 2.*incomplete/);
+    await expect(importTraceFiles([new File(['{"type":"user"'], "only.jsonl")])).rejects.toThrow(/only\.jsonl, line 1/);
+  });
+
+  it("labels slash-command wrappers as harness text", async () => {
+    const result = await importTraceFiles([file("s.jsonl", [
+      { type: "user", message: { content: "<command-name>/clear</command-name>" } },
+      { type: "user", message: { content: "<command-message>x</command-message>" } },
+      { type: "user", message: { content: "<command-args>y</command-args>" } },
+      { type: "user", message: { content: "a real prompt" } },
+    ])]);
+    expect(result.events.map(event => event.role)).toEqual(["harness", "harness", "harness", "user"]);
+  });
+
+  it("does not count known bookkeeping rows as omitted, but still warns on unknown types", async () => {
+    const codex = await importTraceFiles([file("c.jsonl", [
+      { type: "session_meta", payload: { id: "s" } }, { type: "turn_context", payload: {} },
+      { type: "event_msg", payload: { type: "task_started" } }, { type: "event_msg", payload: { type: "token_count" } },
+      { type: "event_msg", payload: { type: "agent_message", message: "echo" } },
+      { type: "event_msg", payload: { type: "user_message", message: "hi" } },
+    ])]);
+    expect(codex.files[0].skipped).toBe(0);
+    expect(codex.warnings).toEqual([]);
+    const claude = await importTraceFiles([file("cl.jsonl", [
+      { type: "file-history-snapshot" }, { type: "queue-operation" }, { type: "system" },
+      { type: "user", message: { content: "hi" } }, { type: "mystery" },
+    ])]);
+    expect(claude.files[0].skipped).toBe(1);
+    expect(claude.warnings.join("")).toMatch(/1 unsupported/);
   });
 
   it("bounds count and byte allocations before reading files", async () => {
